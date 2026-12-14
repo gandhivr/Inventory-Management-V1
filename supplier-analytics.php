@@ -3,6 +3,7 @@ session_start();
 require_once 'config/database.php';
 // Shared report queries (the CSV / PDF exports use the same functions)
 require_once 'includes/report-data.php';
+require_once 'includes/python-client.php';
 
 // Check if user is logged in and is a supplier
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'supplier') {
@@ -49,6 +50,8 @@ try {
     ");
     $low_stock->execute([$supplier_id]);
     $low_stock_products = $low_stock->fetchAll(PDO::FETCH_ASSOC);
+
+    $py_forecast = py_supplier_forecast($pdo, $supplier_id);
 
 } catch (PDOException $e) {
     $error_message = "Error loading analytics: " . $e->getMessage();
@@ -357,6 +360,69 @@ try {
         <?php endif; ?>
 
         <!-- Export Options -->
+        <div class="row mb-4">
+            <div class="col-12">
+                <div class="table-card">
+                    <div class="table-header">
+                        <h5><i class="fas fa-robot text-primary"></i> AI Demand &amp; Restock Forecast</h5>
+                        <span class="badge <?php echo (($py_forecast['powered_by'] ?? 'php') === 'python') ? 'bg-primary' : 'bg-secondary'; ?>">
+                            <?php echo (($py_forecast['powered_by'] ?? 'php') === 'python') ? 'Python Analytics' : 'Standard Estimate'; ?>
+                        </span>
+                    </div>
+                    <?php
+                        $fc_summary = $py_forecast['summary'] ?? [];
+                        $fc_items = array_slice($py_forecast['items'] ?? [], 0, 10);
+                    ?>
+                    <?php if (!empty($fc_items)): ?>
+                        <div class="px-3 pt-2 pb-1 d-flex flex-wrap gap-3 small text-muted">
+                            <span><strong>Critical SKUs:</strong> <?php echo (int) ($fc_summary['critical_count'] ?? 0); ?></span>
+                            <span><strong>Recommended Reorder Units:</strong> <?php echo number_format((int) ($fc_summary['total_recommended_units'] ?? 0)); ?></span>
+                            <span><strong>Est. Restock Budget:</strong> ₹<?php echo number_format((float) ($fc_summary['estimated_restock_value'] ?? 0), 2); ?></span>
+                        </div>
+                        <div class="table-responsive">
+                            <table class="table table-hover mb-0">
+                                <thead>
+                                    <tr>
+                                        <th>Product</th>
+                                        <th>Stock</th>
+                                        <th>Sold (30d)</th>
+                                        <th>Daily Velocity</th>
+                                        <th>Days Left</th>
+                                        <th>Trend</th>
+                                        <th>Suggested Reorder</th>
+                                        <th>Urgency</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <?php foreach ($fc_items as $fc):
+                                        $urg = (string) ($fc['urgency'] ?? 'Healthy');
+                                        $urg_key = strtolower($urg);
+                                        $urg_cls = ($urg_key === 'critical') ? 'bg-danger' : ((str_contains($urg_key, 'reorder') || $urg_key === 'soon') ? 'bg-warning text-dark' : ((str_contains($urg_key, 'slow') || $urg_key === 'watch') ? 'bg-info text-dark' : 'bg-success'));
+                                        $trend = (string) ($fc['trend'] ?? 'Steady');
+                                        $trend_key = strtolower($trend);
+                                        $trend_icon = ($trend_key === 'rising') ? 'fa-arrow-trend-up text-success' : (($trend_key === 'cooling' || $trend_key === 'falling') ? 'fa-arrow-trend-down text-danger' : 'fa-minus text-muted');
+                                    ?>
+                                        <tr>
+                                            <td><a href="update-product.php?id=<?php echo (int) $fc['id']; ?>"><?php echo htmlspecialchars((string) $fc['name']); ?></a></td>
+                                            <td><?php echo (int) $fc['stock']; ?></td>
+                                            <td><?php echo (int) $fc['sold_30d']; ?></td>
+                                            <td><?php echo number_format((float) $fc['daily_velocity'], 2); ?>/day</td>
+                                            <td><?php echo $fc['days_until_stockout'] !== null ? number_format((float) $fc['days_until_stockout'], 1) . 'd' : 'Stable'; ?></td>
+                                            <td><i class="fas <?php echo $trend_icon; ?>"></i> <?php echo htmlspecialchars(ucfirst($trend)); ?></td>
+                                            <td><strong>+<?php echo (int) $fc['recommended_reorder']; ?></strong></td>
+                                            <td><span class="badge <?php echo $urg_cls; ?>"><?php echo htmlspecialchars(ucfirst($urg)); ?></span></td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                    <?php else: ?>
+                        <p class="text-muted p-3 mb-0">Add products to generate demand velocity and restock forecasts.</p>
+                    <?php endif; ?>
+                </div>
+            </div>
+        </div>
+
         <div class="row">
             <div class="col-12">
                 <div class="export-options p-3">
@@ -365,6 +431,9 @@ try {
                         <button class="btn btn-outline-primary btn-sm" onclick="window.print()">
                             <i class="fas fa-print"></i> Print Report
                         </button>
+                        <a href="supplier-export-excel.php" class="btn btn-outline-success btn-sm">
+                            <i class="fas fa-file-excel"></i> Export Excel (.xlsx)
+                        </a>
                         <a href="supplier-export-analytics-csv.php?start_date=<?php echo $start_attr; ?>&end_date=<?php echo $end_attr; ?>" class="btn btn-outline-success btn-sm">
                             <i class="fas fa-file-csv"></i> Export CSV
                         </a>

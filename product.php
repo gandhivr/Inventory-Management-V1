@@ -7,6 +7,8 @@ session_start();
 require_once 'config/database.php';
 require_once 'includes/store.php';
 require_once 'includes/reviews.php';
+require_once 'includes/python-client.php';
+require_once 'includes/recent.php';
 
 $is_logged_in = isset($_SESSION['user_id']);
 $role = $is_logged_in ? ($_SESSION['role'] ?? 'guest') : 'guest';
@@ -75,6 +77,17 @@ if ($product) {
                                        ORDER BY p.stock_quantity > 0 DESC, ABS(p.price - ?) ASC, p.id DESC LIMIT 4');
         $stmt->execute([$product['id'], $product['category_id'], $product['supplier_id'], $product['price']]);
         $similar = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    $py_recs = py_product_recommendations($pdo, [(int) $product['id']], 4);
+
+    // Recently viewed (cookie): show the earlier ones, then remember this product
+    $recently_viewed = [];
+    if ($role === 'buyer' || $role === 'guest') {
+        $recently_viewed = recent_products($pdo, [(int) $product['id']], 8);
+        if ($not_for_sale === '') {
+            recent_track((int) $product['id']);
+        }
     }
 
     if ($role === 'buyer') {
@@ -252,6 +265,13 @@ $meta_desc = $product ? mb_substr(trim(preg_replace('/\s+/', ' ', (string) $prod
                             <li><i class="fas fa-boxes-stacked"></i><span>Stock is checked again when you place your order</span></li>
                             <li><i class="fas fa-receipt"></i><span>Follow your order's status from My Orders</span></li>
                         </ul>
+                        <div data-qr-box style="display:flex;align-items:center;gap:.85rem;margin-top:1rem;padding:.7rem .9rem;border:1px solid #e2e8f0;border-radius:12px;background:#f8fafc;">
+                            <img src="qr-image.php?type=product&amp;id=<?php echo $pid; ?>" alt="QR code for <?php echo store_e($product['name']); ?>" width="68" height="68" loading="lazy" style="border-radius:8px;border:1px solid #e2e8f0;background:#fff;flex-shrink:0;" onerror="var b=this.closest('[data-qr-box]');if(b){b.style.display='none';}">
+                            <div style="font-size:.84rem;line-height:1.4;color:#475569;">
+                                <strong style="display:block;color:#0f172a;font-size:.88rem;"><i class="fas fa-qrcode" style="color:#0284c7;margin-right:.3rem;"></i> Quick mobile QR</strong>
+                                Scan with your phone camera to open or share this product link anytime.
+                            </div>
+                        </div>
                     </div>
                 </article>
 
@@ -266,6 +286,23 @@ $meta_desc = $product ? mb_substr(trim(preg_replace('/\s+/', ' ', (string) $prod
                                 <small>Independent seller on ProStock</small>
                             </div>
                             <a href="product-list.php?supplier=<?php echo (int) $product['supplier_id']; ?>" class="st-btn st-btn-outline st-btn-sm">Visit store</a>
+                        </div>
+                    </section>
+                <?php endif; ?>
+
+                <?php if (!empty($py_recs['items'])):
+                    // honest heading: "bought together" only when past orders really contain these pairs
+                    $rec_bought = max(array_map(fn($r) => (int) ($r['_co_count'] ?? 0), $py_recs['items'])) > 0; ?>
+                    <section class="st-section" aria-labelledby="boughtTogetherTitle">
+                        <div class="st-section-head">
+                            <div>
+                                <h2 id="boughtTogetherTitle"><?php echo $rec_bought ? 'Frequently bought together' : 'Recommended for you'; ?></h2>
+                                <p><?php echo $rec_bought ? 'Shoppers who ordered this also ordered these' : 'Top-rated picks from the same category'; ?></p>
+                            </div>
+                            <a class="st-more" href="product-list.php">Browse catalog <i class="fas fa-arrow-right"></i></a>
+                        </div>
+                        <div class="st-grid">
+                            <?php foreach ($py_recs['items'] as $p) { store_product_card($p, $role, $viewer_id, $return_url); } ?>
                         </div>
                     </section>
                 <?php endif; ?>
@@ -389,6 +426,21 @@ $meta_desc = $product ? mb_substr(trim(preg_replace('/\s+/', ' ', (string) $prod
                         <div class="st-grid">
                             <?php foreach ($more_from_store as $p) { store_product_card($p, $role, $viewer_id, $return_url); } ?>
                         </div>
+                    </section>
+                <?php endif; ?>
+
+                <?php if (!empty($recently_viewed)): ?>
+                    <section class="st-section" aria-labelledby="recentTitle">
+                        <div class="st-section-head">
+                            <div>
+                                <h2 id="recentTitle">Recently viewed</h2>
+                                <p>Pick up where you left off</p>
+                            </div>
+                            <div class="st-section-tools">
+                                <?php store_rail_nav('railRecent', 'Recently viewed'); ?>
+                            </div>
+                        </div>
+                        <?php store_product_rail('railRecent', 'Recently viewed', $recently_viewed, $role, $viewer_id, $return_url); ?>
                     </section>
                 <?php endif; ?>
             <?php endif; ?>

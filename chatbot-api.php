@@ -34,6 +34,7 @@ require_once __DIR__ . '/config/ai-chatbot.php';
 require_once __DIR__ . '/includes/csrf.php';
 require_once __DIR__ . '/includes/address-helpers.php';
 require_once __DIR__ . '/includes/seller.php'; // also loads includes/store.php and includes/orders.php
+require_once __DIR__ . '/includes/python-client.php';
 
 const CHAT_MAX_LEN = 500;       // characters per message (the chat box has the same limit)
 const CHAT_MAX_BODY = 32768;    // bytes per request (message + a few earlier messages)
@@ -1637,6 +1638,26 @@ final class ProStockChat
             }
         }
         if (!$rows && $f['terms'] && !$more) {
+            if (function_exists('py_semantic_search')) {
+                $pyRows = py_semantic_search($this->pdo, implode(' ', $f['terms']), 8);
+                if (!empty($f['category'])) {
+                    $pyRows = array_values(array_filter($pyRows, fn($r) => (int) ($r['category_id'] ?? 0) === (int) $f['category']));
+                }
+                if (isset($f['min']) && $f['min'] !== null) {
+                    $pyRows = array_values(array_filter($pyRows, fn($r) => (float) $r['price'] >= (float) $f['min']));
+                }
+                if (isset($f['max']) && $f['max'] !== null) {
+                    $pyRows = array_values(array_filter($pyRows, fn($r) => !empty($f['below']) ? (float) $r['price'] < (float) $f['max'] : (float) $r['price'] <= (float) $f['max']));
+                }
+                $pyRows = array_slice($pyRows, 0, 4);
+                if ($pyRows) {
+                    $this->remember($pyRows);
+                    $this->ctx['search'] = null;
+                    $names = implode(' or ', array_map(fn($p) => '**' . self::md($p['name']) . '**', array_slice($pyRows, 0, 2)));
+                    return self::out('Smart search found close matches for "' . implode(' ', $f['terms']) . "\": $names.", $this->productCards($pyRows),
+                        [['label' => 'Shop all products', 'href' => 'product-list.php']], ['Show me categories', 'Best sellers'], 'search_semantic');
+                }
+            }
             $close = $this->fuzzyProducts($f['terms']);
             if ($close) {
                 $this->remember($close);
@@ -2227,9 +2248,21 @@ final class ProStockChat
                 [], [['label' => 'Stock editor', 'href' => 'supplier-products.php']], ['Best sellers', 'Sales last 30 days'], 'low_stock_none');
         }
         usort($list, fn($a, $b) => $a['key'] <=> $b['key']);
+        $pyFc = function_exists('py_supplier_forecast') ? py_supplier_forecast($this->pdo, $this->uid) : ['powered_by' => 'php', 'items' => [], 'summary' => []];
+        $pyMap = [];
+        if (($pyFc['powered_by'] ?? 'php') === 'python' && !empty($pyFc['items'])) {
+            foreach ($pyFc['items'] as $fcItem) {
+                $pyMap[(int) ($fcItem['id'] ?? 0)] = $fcItem;
+            }
+        }
         $cards = [];
         foreach (array_slice($list, 0, 4) as $row) {
-            $cards[] = $this->ownProductCard($row['p'], $row['run']['text'] . ' (' . ($units[(int) $row['p']['id']] ?? 0) . ' sold in 30 days)');
+            $pidItem = (int) $row['p']['id'];
+            $sub = $row['run']['text'] . ' (' . ($units[$pidItem] ?? 0) . ' sold in 30 days)';
+            if (isset($pyMap[$pidItem]) && (int) ($pyMap[$pidItem]['recommended_reorder'] ?? 0) > 0) {
+                $sub .= ' · ' . number_format((float) $pyMap[$pidItem]['daily_velocity'], 2) . '/day · Suggested reorder: +' . (int) $pyMap[$pidItem]['recommended_reorder'];
+            }
+            $cards[] = $this->ownProductCard($row['p'], $sub);
         }
         $parts = [];
         if ($out) {
@@ -2242,8 +2275,12 @@ final class ProStockChat
         if ($soon_only > 0) {
             $parts[] = self::plural($soon_only, 'product') . ' likely to run out within 2 weeks';
         }
-        $text = self::plural(count($list), 'product needs', 'products need') . ' restocking: ' . implode(', ', $parts) . '. Most urgent first:';
-        return self::out($text, $cards, [['label' => 'Low stock in the editor', 'href' => 'supplier-products.php?filter=low'], ['label' => 'Import CSV', 'href' => 'supplier-import.php']],
+        $text = self::plural(count($list), 'product needs', 'products need') . ' restocking: ' . implode(', ', $parts) . '.';
+        if (!empty($pyMap) && (int) ($pyFc['summary']['total_recommended_units'] ?? 0) > 0) {
+            $text .= ' Forecast suggests reordering **' . number_format((int) $pyFc['summary']['total_recommended_units']) . ' total units** (est. ' . store_money($pyFc['summary']['estimated_restock_value'] ?? 0) . ').';
+        }
+        $text .= ' Most urgent first:';
+        return self::out($text, $cards, [['label' => 'Low stock in the editor', 'href' => 'supplier-products.php?filter=low'], ['label' => 'Forecast & analytics', 'href' => 'supplier-analytics.php']],
             ['How do I edit stock?', 'Best sellers', 'Orders to handle'], 'low_stock');
     }
 

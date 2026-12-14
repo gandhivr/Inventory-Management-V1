@@ -854,6 +854,13 @@ try {
                             </span>
                         </div>
                     <?php endif; ?>
+                    <div data-qr-box style="display:flex;align-items:center;gap:14px;margin-top:14px;padding:12px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;">
+                        <img src="qr-image.php?type=order&amp;id=<?php echo (int) $order_id; ?>" alt="Order #<?php echo (int) $order_id; ?> QR code" width="76" height="76" loading="lazy" style="border-radius:8px;border:1px solid #e2e8f0;background:#fff;flex-shrink:0;" onerror="var b=this.closest('[data-qr-box]');if(b){b.style.display='none';}">
+                        <div style="font-size:0.86rem;line-height:1.45;color:#475569;">
+                            <strong style="display:block;color:#0f172a;font-size:0.92rem;margin-bottom:2px;"><i class="fas fa-qrcode" style="color:#0284c7;margin-right:4px;"></i>Order Verification QR</strong>
+                            Scan to open Order #<?php echo (int) $order_id; ?> details on mobile during packing or delivery.
+                        </div>
+                    </div>
                 </div>
             </div>
 

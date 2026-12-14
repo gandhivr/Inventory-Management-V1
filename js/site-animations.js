@@ -38,6 +38,18 @@
         var lockUntil = 0;
         var sticky = false;
 
+        // Short placeholder on narrow phones ("Search products, categories and stores" was cut off)
+        var search = header.querySelector('.ec-search input');
+        if (search && window.matchMedia) {
+            var fullPlaceholder = search.getAttribute('placeholder') || '';
+            var narrow = window.matchMedia('(max-width: 480px)');
+            var setPlaceholder = function () {
+                search.setAttribute('placeholder', narrow.matches ? 'Search products & stores' : fullPlaceholder);
+            };
+            setPlaceholder();
+            if (narrow.addEventListener) { narrow.addEventListener('change', setPlaceholder); }
+        }
+
         function measure() {
             var h = header.offsetHeight;
             root.style.setProperty('--ec-header-h', h + 'px');
@@ -58,11 +70,53 @@
         root.classList.add('ec-hdr-auto'); // CSS: transition, and sticky on phones too
         measure();
 
+        // Phones: after scrolling down, the header that slides back in shows only the logo row and
+        // the search box. The category bar and the announcement strip below them are clipped away
+        // (CSS .ec-header--compact uses --ec-cut), so the page underneath never jumps.
+        var phone = window.matchMedia ? window.matchMedia('(max-width: 760px)') : null;
+        var compact = false;
+        var cut = 0;
+
+        // A soft shadow under the short header (the header's own shadow is clipped away with the rest)
+        var shade = document.createElement('div');
+        shade.className = 'ec-hdr-shade';
+        shade.setAttribute('aria-hidden', 'true');
+        header.parentNode.insertBefore(shade, header.nextSibling);
+
+        function cutHeight() {
+            if (!phone || !phone.matches || !header.classList.contains('has-subbar')) { return 0; }
+            var first = header.querySelector('.ec-cats') || header.querySelector('.ec-ticker');
+            if (!first) { return 0; }
+            return Math.max(0, Math.round(header.getBoundingClientRect().bottom - first.getBoundingClientRect().top));
+        }
+
+        function visibleHeight() {
+            return header.offsetHeight - (compact ? cut : 0);
+        }
+
+        function setCompact(value) {
+            if (value === compact) { return; }
+            if (value) {
+                cut = cutHeight();
+                if (cut < 8) { return; }
+                header.style.setProperty('--ec-cut', cut + 'px');
+                shade.style.top = (header.offsetHeight - cut) + 'px';
+            }
+            compact = value;
+            header.classList.toggle('ec-header--compact', value);
+            if (!hidden) { root.style.setProperty('--ec-header-offset', visibleHeight() + 'px'); }
+        }
+
+        function menuOpen() {
+            var nav = document.getElementById('ecNavWrap');
+            return !!(nav && nav.classList.contains('open'));
+        }
+
         function setHidden(value) {
             if (value === hidden) { return; }
             hidden = value;
             header.classList.toggle('ec-header--hidden', value);
-            root.style.setProperty('--ec-header-offset', (value ? 0 : header.offsetHeight) + 'px');
+            root.style.setProperty('--ec-header-offset', (value ? 0 : visibleHeight()) + 'px');
         }
 
         function canHide() {
@@ -82,11 +136,13 @@
             var y = scrollTop();
             var h = header.offsetHeight;
             if (y <= h + 24) {
+                setCompact(false);
                 setHidden(false);
                 lastY = y;
                 if (!sticky) { root.style.setProperty('--ec-header-offset', Math.max(0, h - y) + 'px'); }
                 return;
             }
+            setCompact(!menuOpen() && !header.contains(document.activeElement));
             var dy = y - lastY;
             if (Math.abs(dy) < 6) { return; }
             if (dy > 0) {
@@ -107,11 +163,22 @@
         var resizeTimer = 0;
         window.addEventListener('resize', function () {
             clearTimeout(resizeTimer);
-            resizeTimer = setTimeout(measure, 120);
+            resizeTimer = setTimeout(function () {
+                if (compact) { setCompact(false); }
+                measure();
+                onScroll();
+            }, 120);
+        });
+
+        // Opening the menu shows the whole header again (the clip would cut the menu off)
+        header.addEventListener('click', function (e) {
+            if (e.target.closest && e.target.closest('.ec-nav-toggle')) {
+                setTimeout(function () { if (menuOpen()) { setCompact(false); } }, 0);
+            }
         });
 
         // keyboard users tabbing into the header always see it
-        header.addEventListener('focusin', function () { setHidden(false); });
+        header.addEventListener('focusin', function () { setCompact(false); setHidden(false); });
 
         // e.g. "Add to cart": show the header so the cart icon is visible, and keep it a moment
         document.addEventListener('ps:header-show', function () {

@@ -440,6 +440,7 @@
     .ec-nav-wrap {
         display: none;
         width: 100%;
+        flex-basis: 100%; /* the desktop rule's "flex: 1 1 0" kept the open menu squeezed beside the logo */
         flex-direction: column;
         align-items: stretch;
         padding-top: 0.75rem;
@@ -502,10 +503,62 @@
 .ec-hdr-auto .ec-header.ec-header--hidden {
     transform: translateY(calc(-100% - 4px));
 }
+.ec-hdr-shade {
+    display: none; /* phones only, see below */
+}
 @media (max-width: 760px) {
     /* phones: the two-row header can stay sticky now, because it moves out of the way while reading */
     .ec-hdr-auto .ec-header.has-subbar {
         position: sticky !important;
+    }
+
+    /* After scrolling down, the header that slides back shows only the logo row and the search box.
+       The category bar and the moving announcement strip are clipped off (js sets --ec-cut), so the
+       page below does not jump. A thin line marks the new bottom edge. */
+    .ec-hdr-auto .ec-header.ec-header--compact {
+        clip-path: inset(0 0 var(--ec-cut, 0px) 0);
+    }
+    .ec-hdr-auto .ec-header.ec-header--compact::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: var(--ec-cut, 0px);
+        height: 1px;
+        background: var(--ec-border);
+        pointer-events: none;
+    }
+
+    /* soft shadow below the short header (js adds .ec-hdr-shade right after the header) */
+    .ec-hdr-shade {
+        display: block;
+        position: fixed;
+        left: 0;
+        right: 0;
+        top: 0; /* js puts it right under the short header */
+        height: 10px;
+        z-index: 1029;
+        pointer-events: none;
+        background: linear-gradient(rgba(15, 23, 42, 0.09), rgba(15, 23, 42, 0));
+        opacity: 0;
+        transition: opacity 0.15s ease;
+    }
+    .ec-header--compact:not(.ec-header--hidden) + .ec-hdr-shade {
+        opacity: 1;
+        transition: opacity 0.2s ease 0.2s; /* appears once the header has slid in */
+    }
+
+    /* "Commerce & Inventory" under the logo: not needed on a small screen */
+    .ec-brand-sub {
+        display: none;
+    }
+
+    /* room under the footer so the floating buttons (back-to-top above chat) never sit on its last line */
+    .st-footer {
+        padding-bottom: 4.5rem !important;
+    }
+    .ec-has-chat .st-footer {
+        padding-bottom: 8.5rem !important;
     }
 }
 
@@ -695,6 +748,15 @@
     color: #ffffff;
     border-color: #2563eb;
 }
+@media (max-width: 520px) {
+    /* phones: smaller, and centred above the round 52px chat button (css/chatbot.css) */
+    .ec-back-top {
+        width: 40px;
+        height: 40px;
+        right: calc(0.9rem + 6px);
+        bottom: 0.9rem;
+    }
+}
 
 @keyframes ecFadeUp {
     from { opacity: 0; transform: translateY(10px); }
@@ -745,3 +807,33 @@
     }
 }
 /* Chat assistant styles live in css/chatbot.css (loaded by js/chatbot.js). */
+
+/* ── Live search suggestions (js/search-suggest.js) ─────────────────── */
+.ss-box {
+  position: fixed; z-index: 1300; overflow-y: auto;
+  background: var(--ec-surface); border: 1px solid var(--ec-border);
+  border-radius: 14px; box-shadow: var(--ec-shadow-lg); padding: .4rem;
+  animation: ss-in .14s ease-out;
+}
+@keyframes ss-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.ss-head { font-size: .7rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--ec-text-muted); padding: .55rem .6rem .3rem; }
+.ss-dym { font-size: .82rem; color: var(--ec-text-secondary); padding: .45rem .6rem;
+  background: var(--ec-amber-soft); border-radius: 10px; margin-bottom: .25rem; }
+.ss-opt { display: flex; align-items: center; gap: .7rem; padding: .45rem .6rem; border-radius: 10px;
+  color: var(--ec-text); text-decoration: none; min-height: 44px; }
+.ss-opt:hover, .ss-opt.is-active { background: var(--ec-primary-soft); color: var(--ec-text); text-decoration: none; }
+.ss-opt img, .ss-noimg { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; flex: none;
+  background: var(--ec-surface-subtle); }
+.ss-txt { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.ss-name { font-size: .9rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ss-name mark { background: none; color: var(--ec-primary); padding: 0; }
+.ss-meta { font-size: .75rem; color: var(--ec-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ss-price { font-weight: 700; font-size: .88rem; text-align: right; flex: none; }
+.ss-price small { display: block; font-weight: 500; font-size: .7rem; color: var(--ec-danger); }
+.ss-kind { font-size: .7rem; font-weight: 700; color: var(--ec-indigo); background: var(--ec-indigo-soft);
+  border-radius: 999px; padding: .15rem .5rem; flex: none; }
+.ss-all { justify-content: center; font-weight: 600; color: var(--ec-primary); border-top: 1px solid var(--ec-border);
+  border-radius: 0 0 10px 10px; margin-top: .3rem; }
+.ss-empty { font-size: .85rem; color: var(--ec-text-muted); padding: .8rem .6rem; }
+@media (prefers-reduced-motion: reduce) { .ss-box { animation: none; } }

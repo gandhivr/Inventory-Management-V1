@@ -1,0 +1,8 @@
+starlette>=0.40.0
+uvicorn>=0.30.0
+pandas>=2.2.0
+numpy>=1.26.0
+scipy>=1.13.0
+qrcode>=8.0
+pillow>=10.0.0
+xlsxwriter>=3.2.0

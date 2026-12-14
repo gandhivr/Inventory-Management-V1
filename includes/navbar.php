@@ -153,7 +153,7 @@ if (!$ec_logged_in) {
 }
 ?>
 <?php if (!defined('EC_THEME_LOADED')): ?>
-<link rel="stylesheet" href="css/ecommerce-theme.css?v=10">
+<link rel="stylesheet" href="css/ecommerce-theme.css?v=13">
 <?php endif; ?>
 <?php if (!defined('EC_FA_LOADED')): define('EC_FA_LOADED', true); ?>
 <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
@@ -265,6 +265,7 @@ window.PROSTOCK_CHAT = <?php echo json_encode([
     'csrf' => csrf_token(),
 ], JSON_HEX_TAG | JSON_HEX_AMP); ?>;
 </script>
-<script src="js/site-animations.js?v=5" defer></script>
+<script src="js/site-animations.js?v=7" defer></script>
+<script src="js/search-suggest.js?v=1" defer></script>
 <script src="js/chatbot.js?v=3" defer></script>
 <?php endif; ?>

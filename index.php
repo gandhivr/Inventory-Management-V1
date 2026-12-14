@@ -51,6 +51,11 @@ if ($is_shopper) {
 
     // Rows on the home page are sideways-scrolling rails, so they can hold more than one screen of cards
     $new_arrivals = home_products($pdo, '', [], 12);
+
+    // "Continue browsing": products this shopper opened before (cookie, see includes/recent.php)
+    require_once 'includes/recent.php';
+    $recently_viewed = ($user_role === 'buyer' || $user_role === 'guest') ? recent_products($pdo, [], 12) : [];
+
     $budget_picks = home_products($pdo, 'AND p.price < 500', [], 12, 2, 'p.price DESC, p.id DESC');
 
     // Best sellers: products that appear in orders that were not cancelled
@@ -89,6 +94,44 @@ if ($is_shopper) {
         $stores = [];
     }
 
+    // For the store cards: up to 3 product photos per store (newest first) and the store's average rating
+    if ($stores) {
+        $ids = array_map('intval', array_column($stores, 'id'));
+        $in = implode(',', $ids); // integers only, safe to inline
+        $photos = $ratings = [];
+        try {
+            $rows = $pdo->query("
+                SELECT p.supplier_id, p.image
+                FROM products p
+                JOIN users u ON u.id = p.supplier_id
+                WHERE " . STORE_VISIBLE_SQL . " AND p.supplier_id IN ($in) AND p.image IS NOT NULL AND p.image <> ''
+                ORDER BY p.id DESC
+            ")->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($rows as $r) {
+                $sid = (int) $r['supplier_id'];
+                if (count($photos[$sid] ?? []) >= 3) { continue; }
+                $src = store_image($r['image'], true);
+                if ($src) { $photos[$sid][] = $src; }
+            }
+            $rows = $pdo->query("
+                SELECT p.supplier_id, ROUND(AVG(r.rating), 1) AS avg_rating, COUNT(*) AS review_count
+                FROM product_reviews r
+                JOIN products p ON p.id = r.product_id
+                JOIN users u ON u.id = p.supplier_id
+                WHERE " . STORE_VISIBLE_SQL . " AND p.supplier_id IN ($in)
+                GROUP BY p.supplier_id
+            ")->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($rows as $r) { $ratings[(int) $r['supplier_id']] = $r; }
+        } catch (PDOException $e) {
+            // cards still show without photos or ratings
+        }
+        foreach ($stores as &$s) {
+            $s['photos'] = $photos[(int) $s['id']] ?? [];
+            $s['rating'] = $ratings[(int) $s['id']] ?? null;
+        }
+        unset($s);
+    }
+
     // Real totals for the banner and trust strip (the store list above stops at 8)
     $total_products = $store_count = 0;
     try {
@@ -101,8 +144,9 @@ if ($is_shopper) {
         $store_count = count($stores);
     }
 
-    // Banner slides 2-4: the three biggest categories, with real numbers (products in stock, stores,
-    // lowest price) and the newest product photo from each. No invented discounts or deadlines.
+    // Banner slides 2+: one per category that has stock (biggest first, at most 8), with real numbers
+    // (products in stock, stores, lowest price) and the newest product photo from each.
+    // No invented discounts or deadlines.
     $hero_slides = [];
     try {
         $cat_rows = $pdo->query("
@@ -114,7 +158,7 @@ if ($is_shopper) {
             WHERE " . STORE_VISIBLE_SQL . " AND p.stock_quantity > 0
             GROUP BY p.category_id, c.name, c.description
             ORDER BY cnt DESC, p.category_id
-            LIMIT 3
+            LIMIT 8
         ")->fetchAll(PDO::FETCH_ASSOC);
         $feature_stmt = $pdo->prepare("
             SELECT p.id, p.name, p.price, p.image FROM products p
@@ -248,7 +292,7 @@ if ($is_shopper) {
                         $f = $hs['feature'];
                         $cat_url = 'product-list.php?category=' . (int) $hs['category_id'];
                         $desc = trim((string) $hs['description']); ?>
-                        <div class="hs-slide hs-tone-<?php echo $n + 1; ?>" data-slide data-slide-name="<?php echo store_e($hs['name']); ?>" role="group" aria-roledescription="slide" aria-label="<?php echo $n + 2; ?> of <?php echo $slide_total; ?>">
+                        <div class="hs-slide hs-tone-<?php echo ($n % 8) + 1; ?>" data-slide data-slide-name="<?php echo store_e($hs['name']); ?>" role="group" aria-roledescription="slide" aria-label="<?php echo $n + 2; ?> of <?php echo $slide_total; ?>">
                             <div class="hs-copy">
                                 <span class="hs-kicker"><i class="fas <?php echo store_category_icon($hs['name']); ?>" aria-hidden="true"></i> Shop by category</span>
                                 <h2 class="hs-title"><?php echo store_e($hs['name']); ?></h2>
@@ -306,7 +350,14 @@ if ($is_shopper) {
                         </div>
                         <a class="st-more" href="product-list.php">All products <i class="fas fa-arrow-right"></i></a>
                     </div>
-                    <div class="st-cats">
+                    <?php
+                    // Balanced rows whatever the number of categories: at most 8 per row on a laptop
+                    // (8 -> one row, 9 -> 5 + 4) and at most 4 per row on a tablet (8 -> 4 + 4)
+                    $cat_n = max(1, count($shop_categories));
+                    $cat_cols = (int) ceil($cat_n / ceil($cat_n / 8));
+                    $cat_cols_md = (int) ceil($cat_n / ceil($cat_n / 4));
+                    ?>
+                    <div class="st-cats" style="--cat-cols: <?php echo $cat_cols; ?>; --cat-cols-md: <?php echo $cat_cols_md; ?>;">
                         <?php foreach ($shop_categories as $c): ?>
                             <a class="st-cat" href="product-list.php?category=<?php echo (int) $c['id']; ?>">
                                 <span class="st-cat-icon <?php echo store_category_tone($c['id']); ?>"><i class="fas <?php echo store_category_icon($c['name']); ?>"></i></span>
@@ -315,6 +366,21 @@ if ($is_shopper) {
                             </a>
                         <?php endforeach; ?>
                     </div>
+                </section>
+            <?php endif; ?>
+
+            <?php if ($recently_viewed): ?>
+                <section class="st-section" aria-labelledby="recentTitle">
+                    <div class="st-section-head">
+                        <div>
+                            <h2 id="recentTitle">Continue browsing</h2>
+                            <p>Products you looked at recently</p>
+                        </div>
+                        <div class="st-section-tools">
+                            <?php store_rail_nav('railRecent', 'Continue browsing'); ?>
+                        </div>
+                    </div>
+                    <?php store_product_rail('railRecent', 'Continue browsing', $recently_viewed, $user_role, $viewer_id, 'index.php'); ?>
                 </section>
             <?php endif; ?>
 
@@ -379,14 +445,38 @@ if ($is_shopper) {
                             <h2 id="storesTitle">Shop by store</h2>
                             <p>Every product on ProStock is sold by one of these sellers</p>
                         </div>
+                        <div class="st-section-tools">
+                            <?php store_rail_nav('railStores', 'Stores'); ?>
+                        </div>
                     </div>
-                    <div class="st-stores">
-                        <?php foreach ($stores as $s): ?>
+                    <div class="st-rail st-rail--stores" id="railStores" data-rail role="group" aria-label="Stores">
+                        <?php foreach ($stores as $s):
+                            $tone = store_category_tone($s['id']);
+                            $photos = $s['photos'];
+                            $cnt = (int) $s['cnt'];
+                            $rating = $s['rating'];
+                        ?>
                             <a class="st-store" href="product-list.php?supplier=<?php echo (int) $s['id']; ?>">
-                                <span class="st-store-logo <?php echo store_category_tone($s['id']); ?>"><?php echo store_e(mb_strtoupper(mb_substr($s['store_name'], 0, 1))); ?></span>
-                                <span>
+                                <span class="st-store-photos <?php echo $tone; ?> n<?php echo count($photos); ?>" aria-hidden="true">
+                                    <?php if (!$photos): ?>
+                                        <i class="fas fa-store"></i>
+                                    <?php endif; ?>
+                                    <?php foreach ($photos as $src): ?>
+                                        <img src="<?php echo store_e($src); ?>" alt="" loading="lazy" decoding="async">
+                                    <?php endforeach; ?>
+                                </span>
+                                <span class="st-store-body">
+                                    <span class="st-store-logo <?php echo $tone; ?>"><?php echo store_e(mb_strtoupper(mb_substr($s['store_name'], 0, 1))); ?></span>
                                     <strong><?php echo store_e($s['store_name']); ?></strong>
-                                    <small><?php echo (int) $s['cnt']; ?> product<?php echo (int) $s['cnt'] === 1 ? '' : 's'; ?><?php echo !empty($s['main_category']) ? ' &middot; ' . store_e($s['main_category']) : ''; ?></small>
+                                    <small><?php echo $cnt; ?> product<?php echo $cnt === 1 ? '' : 's'; ?><?php echo !empty($s['main_category']) ? ' &middot; ' . store_e($s['main_category']) : ''; ?></small>
+                                    <span class="st-store-foot">
+                                        <?php if ($rating): ?>
+                                            <span class="st-store-rating"><i class="fas fa-star" aria-hidden="true"></i> <?php echo store_e($rating['avg_rating']); ?> <span>(<?php echo (int) $rating['review_count']; ?>)</span></span>
+                                        <?php else: ?>
+                                            <span class="st-store-new">New store</span>
+                                        <?php endif; ?>
+                                        <span class="st-store-go">Visit <i class="fas fa-arrow-right" aria-hidden="true"></i></span>
+                                    </span>
                                 </span>
                             </a>
                         <?php endforeach; ?>

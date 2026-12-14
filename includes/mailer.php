@@ -477,7 +477,7 @@ function mailer_send_test(PDO $pdo, $to)
     $cfg = mailer_config();
     $when = date('j M Y, g:i:s A');
     $html = mailer_layout('This is a test email from ProStock.',
-        mailer_h1('Test email')
+        mailer_h1('Test email', '&#x2709;&#xFE0F;')
         . mailer_p('Hi,')
         . mailer_p('This is a test email from your ProStock shop. If you can read it, email is working.')
         . mailer_box(mailer_kv([
@@ -801,9 +801,14 @@ function mailer_build_message(array $cfg, $to, $to_name, $subject, $html, $text)
         return preg_replace('/\r\n|\r|\n/', "\r\n", (string) $s);
     };
 
+    // Product photos travel inside the email (see mailer_inline_images), so they show in Gmail
+    // even when the shop runs on localhost or on a server Gmail cannot reach.
+    [$html, $inline] = mailer_inline_images($cfg, (string) $html);
+
     $headers = [
         'Date: ' . date('r'),
         'From: ' . mailer_format_address($cfg['from'], $cfg['from_name']),
+        'Reply-To: ' . mailer_format_address($cfg['from'], $cfg['from_name']), // customers' replies reach the shop inbox
         'To: ' . mailer_format_address($to, $to_name),
         'Subject: ' . mailer_encode_header($subject),
         'Message-ID: <' . bin2hex(random_bytes(16)) . '.' . time() . '@' . $domain . '>',
@@ -818,53 +823,170 @@ function mailer_build_message(array $cfg, $to, $to_name, $subject, $html, $text)
         . "Content-Type: text/plain; charset=UTF-8\r\n"
         . "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
         . quoted_printable_encode($crlf($text)) . "\r\n"
-        . '--' . $boundary . "\r\n"
-        . "Content-Type: text/html; charset=UTF-8\r\n"
+        . '--' . $boundary . "\r\n";
+
+    $html_part = "Content-Type: text/html; charset=UTF-8\r\n"
         . "Content-Transfer-Encoding: base64\r\n\r\n"
-        . rtrim(chunk_split(base64_encode((string) $html), 76, "\r\n")) . "\r\n"
-        . '--' . $boundary . "--\r\n";
+        . rtrim(chunk_split(base64_encode((string) $html), 76, "\r\n")) . "\r\n";
+
+    if (!$inline) {
+        $body .= $html_part;
+    } else {
+        // multipart/related = the HTML plus the photos it shows (referenced as cid:...)
+        $related = '=_psr_' . bin2hex(random_bytes(12));
+        $body .= 'Content-Type: multipart/related; boundary="' . $related . '"' . "\r\n\r\n"
+            . '--' . $related . "\r\n" . $html_part;
+        foreach ($inline as $img) {
+            $body .= '--' . $related . "\r\n"
+                . 'Content-Type: ' . $img['type'] . '; name="' . $img['name'] . '"' . "\r\n"
+                . "Content-Transfer-Encoding: base64\r\n"
+                . 'Content-ID: <' . $img['cid'] . '>' . "\r\n"
+                . 'Content-Disposition: inline; filename="' . $img['name'] . '"' . "\r\n\r\n"
+                . rtrim(chunk_split(base64_encode($img['data']), 76, "\r\n")) . "\r\n";
+        }
+        $body .= '--' . $related . "--\r\n";
+    }
+    $body .= '--' . $boundary . "--\r\n";
 
     return implode("\r\n", $headers) . "\r\n\r\n" . $body;
+}
+
+/**
+ * Swap links to the shop's own photos (uploads/...) for photos attached to the email (cid:...).
+ * Only files that really are inside uploads/ are attached (path checked with realpath), only
+ * jpg/png/gif/webp, at most 12 photos, 400 KB each and 2 MB in total. Anything else keeps its link.
+ * Returns [new html, [['cid', 'type', 'name', 'data'], ...]].
+ */
+function mailer_inline_images(array $cfg, $html)
+{
+    $base = rtrim((string) ($cfg['app_url'] ?? ''), '/') . '/';
+    $root = realpath(__DIR__ . '/../uploads');
+    if ($base === '/' || $root === false || stripos($html, '<img') === false) {
+        return [$html, []];
+    }
+    $types = ['jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'gif' => 'image/gif', 'webp' => 'image/webp'];
+    $parts = [];
+    $by_url = [];
+    $total = 0;
+    $html = preg_replace_callback('/(<img\b[^>]*?\bsrc=")([^"]+)(")/i', function ($m) use ($base, $root, $types, &$parts, &$by_url, &$total) {
+        $url = html_entity_decode($m[2], ENT_QUOTES, 'UTF-8');
+        if (isset($by_url[$url])) {
+            return $m[1] . 'cid:' . $by_url[$url] . $m[3];
+        }
+        if (strpos($url, $base) !== 0 || count($parts) >= 12) {
+            return $m[0];
+        }
+        $rel = rawurldecode(substr($url, strlen($base)));
+        if (strpos($rel, 'uploads/') !== 0 || strpos($rel, "\0") !== false) {
+            return $m[0];
+        }
+        $file = realpath(__DIR__ . '/../' . $rel);
+        if ($file === false || strpos($file, $root . DIRECTORY_SEPARATOR) !== 0 || !is_file($file)) {
+            return $m[0];
+        }
+        $ext = strtolower(pathinfo($file, PATHINFO_EXTENSION));
+        $size = @filesize($file);
+        if (!isset($types[$ext]) || $size === false || $size > 400000 || $total + $size > 2000000) {
+            return $m[0];
+        }
+        $data = @file_get_contents($file);
+        if ($data === false) {
+            return $m[0];
+        }
+        $total += $size;
+        $n = count($parts) + 1;
+        $cid = 'photo' . $n . '.' . bin2hex(random_bytes(6)) . '@prostock';
+        $parts[] = ['cid' => $cid, 'type' => $types[$ext], 'name' => 'photo' . $n . '.' . $ext, 'data' => $data];
+        $by_url[$url] = $cid;
+        return $m[1] . 'cid:' . $cid . $m[3];
+    }, $html);
+    return [$html, $parts];
 }
 
 /* =====================================================================
  * 5. Email layout and building blocks (tables + inline styles for Gmail / Outlook)
  * ===================================================================== */
 
+/**
+ * The frame every email shares: brand header, white card with $content, help box and footer.
+ * Built from tables with inline styles (what Gmail, Outlook and phone mail apps all understand);
+ * the small <style> block only makes the padding smaller on phones.
+ */
 function mailer_layout($preheader, $content)
 {
     $font = MAILER_FONT;
+    $brand = MAILER_BRAND;
     $site = store_e(mailer_url('index.php'));
+    $shop = store_e(mailer_url('product-list.php'));
+    $orders = store_e(mailer_url('buyer-orders.php'));
+    $account = store_e(mailer_url('login.php'));
+    $link = 'color:#475569;text-decoration:none;font-weight:600;';
+    // Spacer after the preview text, so mail apps don't fill the preview with the body text
+    $spacer = str_repeat('&#847;&zwnj;&nbsp;', 40);
+
     return '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">'
         . '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light">'
-        . '<title>ProStock</title></head>'
-        . '<body style="margin:0;padding:0;background:#f1f5f9;-webkit-text-size-adjust:100%;">'
-        . '<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:#f1f5f9;font-size:1px;line-height:1px;">' . store_e($preheader) . '</div>'
-        . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f1f5f9;">'
-        . '<tr><td align="center" style="padding:24px 12px;">'
+        . '<meta name="supported-color-schemes" content="light"><title>ProStock</title>'
+        . '<style>@media only screen and (max-width:620px){.ps-pad{padding:22px 18px !important}.ps-head{padding:16px 18px !important}.ps-tag{display:none !important}h1{font-size:20px !important}}</style>'
+        . '</head>'
+        . '<body style="margin:0;padding:0;background:#eef2f7;-webkit-text-size-adjust:100%;">'
+        . '<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:#eef2f7;font-size:1px;line-height:1px;">' . store_e($preheader) . $spacer . '</div>'
+        . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#eef2f7;">'
+        . '<tr><td align="center" style="padding:28px 10px;">'
         . '<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;">'
-        . '<tr><td style="background:' . MAILER_BRAND . ';border-radius:12px 12px 0 0;padding:18px 28px;">'
-        . '<a href="' . $site . '" style="font-family:' . $font . ';font-size:24px;font-weight:800;letter-spacing:-0.5px;color:#ffffff;text-decoration:none;">'
-        . '<span style="display:inline-block;width:26px;height:26px;line-height:26px;text-align:center;background:#ffffff;color:' . MAILER_BRAND . ';border-radius:6px;font-size:16px;vertical-align:2px;margin-right:8px;">P</span>ProStock</a>'
-        . '</td></tr>'
-        . '<tr><td style="background:#ffffff;border:1px solid #e2e8f0;border-top:0;border-radius:0 0 12px 12px;padding:28px;font-family:' . $font . ';font-size:15px;line-height:1.6;color:#334155;">'
+
+        // Header: logo + short promise
+        . '<tr><td class="ps-head" bgcolor="' . $brand . '" style="background:' . $brand . ';background-image:linear-gradient(135deg,' . $brand . ' 0%,#1d4ed8 100%);border-radius:14px 14px 0 0;padding:20px 32px;">'
+        . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
+        . '<td valign="middle"><a href="' . $site . '" style="font-family:' . $font . ';font-size:24px;font-weight:800;letter-spacing:-0.5px;color:#ffffff;text-decoration:none;">'
+        . '<span style="display:inline-block;width:30px;height:30px;line-height:30px;text-align:center;background:#ffffff;color:' . $brand . ';border-radius:8px;font-size:17px;vertical-align:2px;margin-right:9px;">P</span>ProStock</a></td>'
+        . '<td class="ps-tag" valign="middle" align="right" style="font-family:' . $font . ';font-size:12px;line-height:1.4;color:#dbeafe;">Trusted sellers<br>Pay on delivery</td>'
+        . '</tr></table></td></tr>'
+
+        // Main card
+        . '<tr><td class="ps-pad" style="background:#ffffff;border-left:1px solid #e2e8f0;border-right:1px solid #e2e8f0;padding:32px;font-family:' . $font . ';font-size:15px;line-height:1.6;color:#334155;">'
         . $content
         . '</td></tr>'
-        . '<tr><td style="padding:18px 28px;text-align:center;font-family:' . $font . ';font-size:12px;line-height:1.6;color:#64748b;">'
-        . 'You get this email because you have an account on ProStock.<br>'
-        . '<a href="' . $site . '" style="color:#64748b;text-decoration:underline;">ProStock</a> &middot; Shop from trusted sellers, pay on delivery'
+
+        // Help strip
+        . '<tr><td class="ps-pad" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:0 0 14px 14px;padding:18px 32px;font-family:' . $font . ';font-size:13px;line-height:1.6;color:#475569;">'
+        . '<strong style="color:#0f172a;">Need help?</strong> Just reply to this email and we will get back to you.'
+        . '</td></tr>'
+
+        // Footer
+        . '<tr><td style="padding:22px 24px 8px;text-align:center;font-family:' . $font . ';font-size:13px;line-height:1.6;">'
+        . '<a href="' . $shop . '" style="' . $link . '">Shop</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;'
+        . '<a href="' . $orders . '" style="' . $link . '">My orders</a>&nbsp;&nbsp;&middot;&nbsp;&nbsp;'
+        . '<a href="' . $account . '" style="' . $link . '">My account</a>'
+        . '</td></tr>'
+        . '<tr><td style="padding:4px 24px 12px;text-align:center;font-family:' . $font . ';font-size:12px;line-height:1.6;color:#94a3b8;">'
+        . '&copy; ' . date('Y') . ' ProStock &middot; Shop from trusted sellers, pay on delivery<br>'
+        . 'You get this email because you have an account on ProStock.'
         . '</td></tr>'
         . '</table></td></tr></table></body></html>';
 }
 
 function mailer_text_footer()
 {
-    return "\n--\nYou get this email because you have an account on ProStock.\n" . mailer_url('index.php') . "\n";
+    return "\n--\nNeed help? Just reply to this email.\n"
+        . 'Shop: ' . mailer_url('product-list.php') . "\nMy orders: " . mailer_url('buyer-orders.php') . "\n"
+        . "You get this email because you have an account on ProStock.\n";
 }
 
-function mailer_h1($text)
+/**
+ * Main heading. $icon (an emoji) is shown in a round badge above it; $tone colours the badge:
+ * blue, green, amber, red.
+ */
+function mailer_h1($text, $icon = '', $tone = 'blue')
 {
-    return '<h1 style="margin:0 0 14px;font-family:' . MAILER_FONT . ';font-size:22px;line-height:1.3;font-weight:800;color:#0f172a;">' . store_e($text) . '</h1>';
+    $badge = '';
+    if ($icon !== '') {
+        $bg = ['blue' => '#eff6ff', 'green' => '#ecfdf5', 'amber' => '#fffbeb', 'red' => '#fef2f2'][$tone] ?? '#eff6ff';
+        $badge = '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 16px;"><tr>'
+            . '<td width="56" height="56" align="center" valign="middle" bgcolor="' . $bg . '" style="width:56px;height:56px;background:' . $bg . ';border-radius:28px;font-size:28px;line-height:56px;">'
+            . $icon . '</td></tr></table>';
+    }
+    return $badge . '<h1 style="margin:0 0 14px;font-family:' . MAILER_FONT . ';font-size:24px;line-height:1.3;font-weight:800;letter-spacing:-0.3px;color:#0f172a;">' . store_e($text) . '</h1>';
 }
 
 function mailer_h2($text)
@@ -934,16 +1056,20 @@ function mailer_items_html(array $items, $show_store = false)
     foreach ($items as $it) {
         $img = !empty($it['image']) ? store_image($it['image'], true) : null;
         $thumb = $img
-            ? '<img src="' . store_e(mailer_file_url($img)) . '" width="56" height="56" alt="" style="display:block;width:56px;height:56px;border-radius:8px;object-fit:cover;border:1px solid #e2e8f0;">'
-            : '<div style="width:56px;height:56px;line-height:56px;border-radius:8px;background:#f1f5f9;border:1px solid #e2e8f0;text-align:center;font-family:' . $font . ';font-size:20px;color:#94a3b8;">&#9634;</div>';
+            ? '<img src="' . store_e(mailer_file_url($img)) . '" width="64" height="64" alt="' . store_e($it['name']) . '" style="display:block;width:64px;height:64px;border-radius:10px;object-fit:cover;border:1px solid #e2e8f0;">'
+            : '<div style="width:64px;height:64px;line-height:64px;border-radius:10px;background:#f1f5f9;border:1px solid #e2e8f0;text-align:center;font-family:' . $font . ';font-size:22px;color:#94a3b8;">&#9634;</div>';
+        $name = store_e($it['name']);
+        if (!empty($it['product_id'])) {
+            $name = '<a href="' . store_e(mailer_url('product.php?id=' . (int) $it['product_id'])) . '" style="color:#0f172a;text-decoration:none;">' . $name . '</a>';
+        }
         $html .= '<tr>'
-            . '<td width="68" valign="top" style="padding:10px 12px 10px 0;border-top:1px solid #e2e8f0;">' . $thumb . '</td>'
-            . '<td valign="top" style="padding:10px 8px 10px 0;border-top:1px solid #e2e8f0;font-family:' . $font . ';">'
-            . '<div style="font-size:14px;font-weight:700;color:#0f172a;line-height:1.4;">' . store_e($it['name']) . '</div>'
+            . '<td width="78" valign="top" style="padding:12px 14px 12px 0;border-top:1px solid #e2e8f0;">' . $thumb . '</td>'
+            . '<td valign="top" style="padding:12px 8px 12px 0;border-top:1px solid #e2e8f0;font-family:' . $font . ';">'
+            . '<div style="font-size:15px;font-weight:700;color:#0f172a;line-height:1.4;">' . $name . '</div>'
             . '<div style="font-size:13px;color:#64748b;line-height:1.5;">Qty ' . (int) $it['quantity'] . ' &times; ' . store_e(store_money($it['price'])) . '</div>'
             . ($show_store && !empty($it['store_name']) ? '<div style="font-size:12px;color:#64748b;line-height:1.5;">Sold by ' . store_e($it['store_name']) . '</div>' : '')
             . '</td>'
-            . '<td valign="top" align="right" style="padding:10px 0;border-top:1px solid #e2e8f0;font-family:' . $font . ';font-size:14px;font-weight:700;color:#0f172a;white-space:nowrap;">'
+            . '<td valign="top" align="right" style="padding:12px 0;border-top:1px solid #e2e8f0;font-family:' . $font . ';font-size:15px;font-weight:700;color:#0f172a;white-space:nowrap;">'
             . store_e(store_money($it['line_total'])) . '</td>'
             . '</tr>';
     }
@@ -1138,7 +1264,7 @@ function mailer_send_welcome(PDO $pdo, $user_id)
                 $list_text .= ($i + 1) . '. ' . $t . ': ' . $d . "\n";
             }
             $html = mailer_layout('Your ProStock account is ready. Start shopping and pay on delivery.',
-                mailer_h1('Welcome to ProStock!') . $hi
+                mailer_h1('Welcome to ProStock!', '&#x1F44B;') . $hi
                 . mailer_p('Your account is ready. Here is how shopping on ProStock works:')
                 . '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">' . $list . '</table>'
                 . mailer_button(mailer_url('product-list.php'), 'Start shopping')
@@ -1165,7 +1291,7 @@ function mailer_send_welcome(PDO $pdo, $user_id)
             $list_text .= ($i + 1) . '. ' . $t . ': ' . $d . "\n   " . $url . "\n";
         }
         $html = mailer_layout('Your seller account is ready. Your store is waiting for approval.',
-            mailer_h1('Welcome to ProStock, ' . $store . '!') . $hi
+            mailer_h1('Welcome to ProStock, ' . $store . '!', '&#x1F3EA;') . $hi
             . mailer_p('Your seller account is ready. Thank you for joining ProStock.')
             . mailer_box('<strong>Your store is waiting for approval.</strong><br>Our team checks every new store before its products go live. We will email you as soon as your store is approved.', 'amber')
             . mailer_h2('What to do next')
@@ -1198,7 +1324,7 @@ function mailer_send_order_placed(PDO $pdo, $order_id)
 
         // --- Buyer ---
         $html = mailer_layout('Order #' . $id . ' placed: ' . $total . ', pay on delivery.',
-            mailer_h1('Thank you for your order!')
+            mailer_h1('Thank you for your order!', '&#x1F6CD;&#xFE0F;', 'green')
             . mailer_p('Hi ' . store_e($o['buyer_name']) . ',')
             . mailer_p('We have received your order and sent it to the seller. We will email you when it is packed, shipped and delivered.')
             . mailer_tracker_html($timeline)
@@ -1227,7 +1353,7 @@ function mailer_send_order_placed(PDO $pdo, $order_id)
             $n = array_sum(array_column($s['items'], 'quantity'));
             $view = mailer_url('order-details.php?id=' . $id);
             $html = mailer_layout('New order #' . $id . ': ' . $n . ' item' . ($n === 1 ? '' : 's') . ' to pack (' . $sub . ').',
-                mailer_h1('New order #' . $id . ' for ' . $s['store'])
+                mailer_h1('New order #' . $id . ' for ' . $s['store'], '&#x1F6D2;', 'green')
                 . mailer_p('Hi ' . store_e($s['name']) . ',')
                 . mailer_p('Good news: ' . store_e($o['ship_name']) . ' ordered from your store. Please pack these items and mark the order as <strong>Processing</strong> in the Seller Hub.')
                 . mailer_box(mailer_kv([
@@ -1278,7 +1404,7 @@ function mailer_send_order_status(PDO $pdo, $order_id, $status, $actor_role = 'a
             case 'processing':
                 $subject = 'Order #' . $id . ' is being packed';
                 $pre = 'The seller confirmed your order and is packing it.';
-                $body = mailer_h1('Your order is being packed') . $hi
+                $body = mailer_h1('Your order is being packed', '&#x1F4E6;') . $hi
                     . mailer_p('Good news! The seller has confirmed order <strong>#' . $id . '</strong> and is packing it now. We will email you again when it ships.')
                     . mailer_tracker_html($timeline);
                 $lead = "Good news! The seller has confirmed order #$id and is packing it now. We will email you again when it ships.";
@@ -1286,7 +1412,7 @@ function mailer_send_order_status(PDO $pdo, $order_id, $status, $actor_role = 'a
             case 'shipped':
                 $subject = 'Order #' . $id . ' is on its way';
                 $pre = 'Your order has shipped. Keep ' . $total . ' ready to pay on delivery.';
-                $body = mailer_h1('Your order is on its way') . $hi
+                $body = mailer_h1('Your order is on its way', '&#x1F69A;') . $hi
                     . mailer_p('Order <strong>#' . $id . '</strong> has left the seller and is on its way to you.')
                     . mailer_tracker_html($timeline)
                     . mailer_box('<strong>Pay on delivery:</strong> please keep ' . store_e($total) . ' ready for the delivery person.', 'blue')
@@ -1311,7 +1437,7 @@ function mailer_send_order_status(PDO $pdo, $order_id, $status, $actor_role = 'a
                         . '<a href="' . store_e($url) . '" style="display:inline-block;padding:7px 14px;border:1px solid ' . MAILER_BRAND . ';border-radius:8px;font-family:' . MAILER_FONT . ';font-size:13px;font-weight:700;color:' . MAILER_BRAND . ';text-decoration:none;">&#9733; Write a review</a></td></tr>';
                     $reviews_text .= '- ' . $it['name'] . ': ' . $url . "\n";
                 }
-                $body = mailer_h1('Your order was delivered') . $hi
+                $body = mailer_h1('Your order was delivered', '&#x1F389;', 'green') . $hi
                     . mailer_p('Order <strong>#' . $id . '</strong> was delivered. We hope you enjoy it!')
                     . mailer_tracker_html($timeline)
                     . mailer_h2('How was it?')
@@ -1323,7 +1449,7 @@ function mailer_send_order_status(PDO $pdo, $order_id, $status, $actor_role = 'a
                 $who = $actor_role === 'supplier' ? 'The seller cancelled this order.' : 'ProStock cancelled this order.';
                 $subject = 'Order #' . $id . ' was cancelled';
                 $pre = $who . ' You will not be charged.';
-                $body = mailer_h1('Your order was cancelled') . $hi
+                $body = mailer_h1('Your order was cancelled', '&#x274C;', 'red') . $hi
                     . mailer_box('<strong>' . store_e($who) . '</strong><br>Order #' . $id . ' will not be delivered. You pay on delivery, so you have not been charged anything.', 'red')
                     . mailer_p('The items went back into stock, so you can order them again at any time.');
                 $lead = "$who\nOrder #$id will not be delivered. You pay on delivery, so you have not been charged anything.";
@@ -1355,7 +1481,7 @@ function mailer_send_buyer_cancelled(PDO $pdo, $order_id)
         $view = mailer_url('order-details.php?id=' . $id);
 
         $html = mailer_layout('You cancelled order #' . $id . '. Nothing to pay.',
-            mailer_h1('Your order was cancelled')
+            mailer_h1('Your order was cancelled', '&#x274C;', 'red')
             . mailer_p('Hi ' . store_e($o['buyer_name']) . ',')
             . mailer_box('<strong>You cancelled order #' . $id . '.</strong><br>The sellers have been told, so nothing will be delivered and you have nothing to pay.', 'red')
             . mailer_h2('Cancelled items')
@@ -1369,7 +1495,7 @@ function mailer_send_buyer_cancelled(PDO $pdo, $order_id)
 
         foreach (mailer_order_sellers($o) as $s) {
             $html = mailer_layout('The buyer cancelled order #' . $id . '. Do not ship these items.',
-                mailer_h1('Order #' . $id . ' was cancelled')
+                mailer_h1('Order #' . $id . ' was cancelled', '&#x26A0;&#xFE0F;', 'amber')
                 . mailer_p('Hi ' . store_e($s['name']) . ',')
                 . mailer_box('<strong>The buyer cancelled order #' . $id . '.</strong><br>Please do not pack or ship these items. They went back into your stock automatically.', 'red')
                 . mailer_h2('Items from your store')
@@ -1403,7 +1529,7 @@ function mailer_send_seller_review(PDO $pdo, $seller_id, $status, $note = '')
         if ($status === 'approved') {
             $hub = mailer_url('supplier-dashboard.php');
             $html = mailer_layout('Your store is approved. Your products are now in the shop.',
-                mailer_h1('Your store is approved!')
+                mailer_h1('Your store is approved!', '&#x1F389;', 'green')
                 . mailer_p('Hi ' . store_e($name) . ',')
                 . mailer_box('<strong>' . store_e($store) . ' is now live on ProStock.</strong><br>Your products are visible in the shop and buyers can order them.', 'green')
                 . ($note !== '' ? mailer_p('Note from our team: <em>' . store_e($note) . '</em>') : '')
@@ -1420,7 +1546,7 @@ function mailer_send_seller_review(PDO $pdo, $seller_id, $status, $note = '')
 
         $profile = mailer_url('supplier-profile.php');
         $html = mailer_layout('Your store needs a few changes before it can go live.',
-            mailer_h1('Your store needs some changes')
+            mailer_h1('Your store needs some changes', '&#x1F4DD;', 'amber')
             . mailer_p('Hi ' . store_e($name) . ',')
             . mailer_p('Thank you for setting up ' . store_e($store) . '. We could not approve your store yet, so your products are not in the shop for now.')
             . mailer_box('<strong>Reason from our team:</strong><br>' . ($note !== '' ? store_e($note) : 'No reason was given.'), 'red')

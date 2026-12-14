@@ -379,6 +379,7 @@ function sh_short_name($name)
                             <a href="supplier-products.php"><i class="fas fa-pen-to-square"></i> Edit stock &amp; prices</a>
                             <a href="supplier-import.php"><i class="fas fa-file-import"></i> Import products (CSV)</a>
                             <a href="supplier-import.php?export=1"><i class="fas fa-file-export"></i> Export products (CSV)</a>
+                            <a href="supplier-export-excel.php"><i class="fas fa-file-excel" style="color:#16a34a"></i> Excel workbook (.xlsx)</a>
                             <a href="supplier-export-products-pdf.php" target="_blank" rel="noopener"><i class="fas fa-file-pdf"></i> Products report (PDF)</a>
                             <a href="supplier-export-orders-csv.php"><i class="fas fa-file-csv"></i> Orders (CSV)</a>
                             <a href="supplier-export-orders-pdf.php" target="_blank" rel="noopener"><i class="fas fa-file-pdf"></i> Orders report (PDF)</a>

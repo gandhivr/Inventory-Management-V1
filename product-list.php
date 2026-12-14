@@ -87,11 +87,6 @@ if ($category_filter > 0) {
     $where[] = 'p.category_id = ?';
     $params[] = $category_filter;
 }
-if ($search !== '') {
-    $like = '%' . addcslashes($search, '%_\\') . '%';
-    $where[] = '(p.name LIKE ? OR p.description LIKE ? OR c.name LIKE ? OR COALESCE(sp.company_name, u.username) LIKE ?)';
-    array_push($params, $like, $like, $like, $like);
-}
 if ($min_price !== null) {
     $where[] = 'p.price >= ?';
     $params[] = $min_price;
@@ -107,6 +102,14 @@ if ($stock_filter === 'in_stock') {
 } elseif ($stock_filter === 'out_of_stock') {
     $where[] = 'p.stock_quantity <= 0';
 }
+// the search condition goes last, so it can be swapped for "close matches" below
+$filter_where = $where;
+$filter_params = $params;
+if ($search !== '') {
+    $like = '%' . addcslashes($search, '%_\\') . '%';
+    $where[] = '(p.name LIKE ? OR p.description LIKE ? OR c.name LIKE ? OR COALESCE(sp.company_name, u.username) LIKE ?)';
+    array_push($params, $like, $like, $like, $like);
+}
 $where_sql = 'WHERE ' . implode(' AND ', $where);
 
 // ---- Count + one page of results ----
@@ -114,11 +117,39 @@ $stmt = $pdo->prepare("SELECT COUNT(*) $from_sql $where_sql");
 $stmt->execute($params);
 $total = (int) $stmt->fetchColumn();
 
+// ---- Typo-tolerant search for shoppers (includes/smart.php, plain PHP) ----
+// No exact match for "hedphones"? Rank the catalog by similarity (words + 3-letter pieces) and
+// show the close matches, with a "Did you mean headphones?" suggestion.
+$search_fuzzy = false;
+$search_suggest = null;
+$order_sql = $sort_options[$sort][1];
+if ($search !== '' && $total === 0 && $is_shopper) {
+    require_once 'includes/python-client.php';
+    $catalog = smart_catalog($pdo);
+    $search_suggest = smart_did_you_mean($catalog, $search);
+    $ranked = smart_keep_close(smart_search_rank($catalog, $search_suggest ?? $search, 48, 0.12));
+    if ($ranked) {
+        $ids = array_map('intval', array_column($ranked, 'id'));
+        $id_list = implode(',', $ids); // integers only
+        $where = $filter_where;
+        $where[] = "p.id IN ($id_list)";
+        $params = $filter_params;
+        $where_sql = 'WHERE ' . implode(' AND ', $where);
+        $stmt = $pdo->prepare("SELECT COUNT(*) $from_sql $where_sql");
+        $stmt->execute($params);
+        $total = (int) $stmt->fetchColumn();
+        $search_fuzzy = $total > 0;
+        if (shop_param('sort') === '') {
+            $order_sql = "FIELD(p.id, $id_list)"; // best match first unless a sort was chosen
+        }
+    }
+}
+
 $pages = max(1, (int) ceil($total / STORE_PAGE_SIZE));
 $page = min($pages, max(1, (int) shop_param('page')));
 $offset = ($page - 1) * STORE_PAGE_SIZE;
 
-$stmt = $pdo->prepare(store_product_sql() . " $where_sql ORDER BY {$sort_options[$sort][1]} LIMIT " . STORE_PAGE_SIZE . " OFFSET $offset");
+$stmt = $pdo->prepare(store_product_sql() . " $where_sql ORDER BY $order_sql LIMIT " . STORE_PAGE_SIZE . " OFFSET $offset");
 $stmt->execute($params);
 $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -176,7 +207,7 @@ $to_n = $offset + count($products);
 $summary = $total === 0 ? 'No products found'
     : ($pages > 1 ? "Showing {$from_n}–{$to_n} of {$total} products" : ($total === 1 ? '1 product' : "$total products"));
 if ($search !== '') {
-    $summary .= ' for "' . $search . '"';
+    $summary .= $search_fuzzy ? ' close to "' . ($search_suggest ?? $search) . '"' : ' for "' . $search . '"';
 }
 
 // ---- Active filter chips (each link removes one filter) ----
@@ -290,6 +321,20 @@ $card_role = $role === 'guest' ? 'guest' : $role;
                         </a>
                     <?php endforeach; ?>
                     <a class="st-chip" href="product-list.php<?php echo $sort !== 'newest' ? '?sort=' . $sort : ''; ?>">Clear all</a>
+                </div>
+            <?php endif; ?>
+
+            <?php if ($search_fuzzy || ($search_suggest !== null && $total === 0)): ?>
+                <div class="st-didyoumean" role="status">
+                    <i class="fas fa-wand-magic-sparkles" aria-hidden="true"></i>
+                    <span>
+                        No exact matches for <strong>"<?php echo store_e($search); ?>"</strong>.
+                        <?php if ($search_suggest !== null): ?>
+                            <?php $dym_query = array_diff_key($_GET, ['page' => 1]); $dym_query['search'] = $search_suggest; ?>
+                            Did you mean <a href="product-list.php?<?php echo store_e(http_build_query($dym_query)); ?>"><strong><?php echo store_e($search_suggest); ?></strong></a>?
+                        <?php endif; ?>
+                        <?php if ($search_fuzzy): ?>Showing the closest products instead.<?php endif; ?>
+                    </span>
                 </div>
             <?php endif; ?>
 

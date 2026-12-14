@@ -19,3 +19,7 @@ config/ai-secrets.php
 
 # Email (SMTP) password: copy config/mail-secrets.example.php to this name (never commit it)
 config/mail-secrets.php
+
+# Python cache (optional local Python service)
+__pycache__/
+*.pyc

@@ -481,8 +481,8 @@ function store_head_assets()
     <?php /* Tiny inline flag (no extra request): CSS can style JS-only parts (toasts, filter drawer, image fade)
              before the deferred scripts run, so nothing jumps when they start. */ ?>
     <script>document.documentElement.classList.add('st-js');</script>
-    <link rel="stylesheet" href="css/ecommerce-theme.css?v=10">
-    <link rel="stylesheet" href="css/store.css?v=10">
+    <link rel="stylesheet" href="css/ecommerce-theme.css?v=12">
+    <link rel="stylesheet" href="css/store.css?v=18">
     <link rel="stylesheet" href="css/store-buyer.css?v=5">
     <script src="js/store.js?v=7" defer></script>
     <script src="js/store-buyer.js?v=3" defer></script>
