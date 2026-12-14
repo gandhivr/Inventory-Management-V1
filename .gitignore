@@ -16,3 +16,6 @@ desktop.ini
 
 # Optional local AI API keys (never commit secrets)
 config/ai-secrets.php
+
+# Email (SMTP) password: copy config/mail-secrets.example.php to this name (never commit it)
+config/mail-secrets.php

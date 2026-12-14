@@ -113,6 +113,28 @@ INSERT INTO `categories` (`id`, `name`, `description`, `created_at`) VALUES
 -- --------------------------------------------------------
 
 --
+-- Table structure for table `email_log`
+--
+
+CREATE TABLE `email_log` (
+  `id` int(11) NOT NULL,
+  `to_email` varchar(254) NOT NULL,
+  `to_name` varchar(100) NOT NULL DEFAULT '',
+  `subject` varchar(255) NOT NULL DEFAULT '',
+  `template` varchar(40) NOT NULL DEFAULT '',
+  `related_type` varchar(20) NOT NULL DEFAULT '',
+  `related_id` int(11) DEFAULT NULL,
+  `html` mediumtext NOT NULL,
+  `text` mediumtext NOT NULL,
+  `status` enum('queued','sent','failed','logged') NOT NULL DEFAULT 'queued',
+  `error` varchar(255) NOT NULL DEFAULT '',
+  `attempts` int(11) NOT NULL DEFAULT 0,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `sent_at` timestamp NULL DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+--
 -- Table structure for table `orders`
 --
 
@@ -422,6 +444,16 @@ ALTER TABLE `categories`
   ADD UNIQUE KEY `name` (`name`);
 
 --
+-- Indexes for table `email_log`
+--
+ALTER TABLE `email_log`
+  ADD PRIMARY KEY (`id`),
+  ADD KEY `email_created` (`created_at`),
+  ADD KEY `email_status` (`status`,`created_at`),
+  ADD KEY `email_template` (`template`,`created_at`),
+  ADD KEY `email_to` (`to_email`),
+  ADD KEY `email_related` (`related_type`,`related_id`);
+--
 -- Indexes for table `orders`
 --
 ALTER TABLE `orders`
@@ -511,6 +543,11 @@ ALTER TABLE `cart`
 ALTER TABLE `categories`
   MODIFY `id` int(11) NOT NULL AUTO_INCREMENT, AUTO_INCREMENT=9;
 
+--
+-- AUTO_INCREMENT for table `email_log`
+--
+ALTER TABLE `email_log`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
 --
 -- AUTO_INCREMENT for table `orders`
 --

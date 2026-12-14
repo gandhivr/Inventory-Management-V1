@@ -43,4 +43,9 @@ if ($order_id <= 0) {
 }
 
 [$ok, $message] = order_buyer_cancel($pdo, $order_id, (int) $_SESSION['user_id']);
+if ($ok) {
+    // Confirmation to the buyer + "don't ship" notice to each seller (mailer checks the order really is cancelled)
+    require_once 'includes/mailer.php';
+    mailer_send_buyer_cancelled($pdo, $order_id);
+}
 cancel_back($order_id, $back_to_details, $ok, $message);

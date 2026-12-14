@@ -8,6 +8,46 @@ require_once 'config/database.php';
 require_once 'includes/store.php'; // store_take_pending_cart(), store_safe_return()
 require_once 'includes/activity.php'; // activity_log() for admin sign-ins and failed sign-ins
 
+// Login attempt limit (stops password guessing).
+// Every wrong password is already saved in activity_log as 'auth.login_failed', with the name that
+// was typed and the IP address. If, in the last 15 minutes, one account name has 5 failures, or one
+// IP address has 20, sign-in is paused for that name / address until the oldest failure is
+// 15 minutes old. Returns how many minutes to wait, or 0 when sign-in is allowed.
+// If the activity_log table is missing (old database), it never blocks anyone.
+define('LOGIN_WINDOW_MIN', 15);
+define('LOGIN_MAX_PER_NAME', 5);
+define('LOGIN_MAX_PER_IP', 20);
+
+function login_wait_minutes(PDO $pdo, $typed_name)
+{
+    $name = mb_substr((string) $typed_name, 0, 60);
+    $ip = isset($_SERVER['REMOTE_ADDR']) ? substr((string) $_SERVER['REMOTE_ADDR'], 0, 45) : '';
+    $wait = 0;
+    try {
+        foreach ([['actor_name', $name, LOGIN_MAX_PER_NAME], ['ip', $ip, LOGIN_MAX_PER_IP]] as $rule) {
+            list($column, $value, $max) = $rule;
+            if ($value === '') {
+                continue;
+            }
+            // $column is one of two fixed names above, never user input
+            $stmt = $pdo->prepare("SELECT COUNT(*) AS n,
+                                          TIMESTAMPDIFF(SECOND, NOW(), MIN(created_at) + INTERVAL " . LOGIN_WINDOW_MIN . " MINUTE) AS secs
+                                   FROM activity_log
+                                   WHERE action = 'auth.login_failed' AND $column = ?
+                                     AND created_at > NOW() - INTERVAL " . LOGIN_WINDOW_MIN . " MINUTE");
+            $stmt->execute([$value]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($row && (int) $row['n'] >= $max) {
+                $wait = max($wait, (int) ceil(max(1, (int) $row['secs']) / 60));
+            }
+        }
+    } catch (PDOException $e) {
+        error_log('Login limit check skipped: ' . $e->getMessage());
+        return 0;
+    }
+    return $wait;
+}
+
 // Check if the form was submitted using POST method
 // This ensures the script only processes actual login form submissions
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -25,6 +65,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // Redirect back to login form with error message if fields are empty
         header('Location: login.php?error=Please enter both username and password');
         exit(); // Stop script execution after redirect
+    }
+
+    // Too many wrong passwords recently: don't even check this one (see login_wait_minutes())
+    $wait = login_wait_minutes($pdo, $username);
+    if ($wait > 0) {
+        header('Location: login.php?error=' . urlencode('Too many wrong passwords. For your safety, please wait '
+            . $wait . ' minute' . ($wait === 1 ? '' : 's') . ' and try again.'));
+        exit();
     }
 
     try {

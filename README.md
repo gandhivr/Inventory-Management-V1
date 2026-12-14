@@ -184,16 +184,32 @@ http://localhost/Inventory-Management-V1/
 ## 🔑 Default Credentials
 
 > [!IMPORTANT]
-> Change default passwords after your initial setup in production environments.
+> The demo database ships with a known admin password for local testing. **Before going live, sign in as admin and change it** (Manage Users → Edit), and change or delete the demo supplier accounts.
 
 | Role | Username / Email | Password | Dashboard Link |
 | :--- | :--- | :--- | :--- |
-| 👑 **Admin** | `admin` | `admin123` | [Admin Dashboard](file:///e:/inventory-management-2/admin-dashboard.php) |
+| 👑 **Admin** | `admin` | Shown on the login page on **localhost only**, or made for you by `setup-admin.php` on a fresh install | [Admin Dashboard](file:///e:/inventory-management-2/admin-dashboard.php) |
 | 🏬 **Supplier** | Create via `/register.php` (Select Role: Supplier) | Your Password | [Supplier Dashboard](file:///e:/inventory-management-2/supplier-dashboard.php) |
 | 🛒 **Buyer** | Create via `/register.php` (Select Role: Buyer) | Your Password | [Buyer Dashboard](file:///e:/inventory-management-2/buyer-dashboard.php) |
 
 ---
 
+## ✉️ Email Setup (Gmail SMTP)
+
+The shop sends emails for: welcome (buyer / seller), order confirmation, a "new order" notice to each seller (only their own items), order status updates with a progress tracker (processing, shipped, delivered, cancelled), buyer cancellations, and seller store approval / rejection. Admins can see every email, preview it, retry failed ones and send a test email at **Admin → Emails**.
+
+Without a password the shop only **saves** emails in the `email_log` table (status `logged`) and sends nothing, which is the safe default for local testing.
+
+1. In your Google account turn on **2-Step Verification**, then create an **App Password** (Security → App passwords). Copy the 16 letters.
+2. Copy `config/mail-secrets.example.php` to `config/mail-secrets.php` and fill in `SMTP_USERNAME`, `SMTP_PASSWORD` (the App Password) and `MAIL_FROM`. On a live site also set `APP_URL` (for example `https://yourshop.example.com`) so links in emails point to it. You can use environment variables with the same names instead of the file.
+3. Open **Admin → Emails → Send test email**.
+
+> [!WARNING]
+> `config/mail-secrets.php` is in `.gitignore`. Never commit it or paste the App Password anywhere public. On hosting, upload it with the File Manager.
+
+For a database created from an older copy of `inventory_management.sql`, run `database/phase5-email.sql` once in phpMyAdmin.
+
+---
 ## 📊 Export & Analytics Capabilities
 
 | Feature | PDF Export | CSV Export | Excel Export | Target Audience |

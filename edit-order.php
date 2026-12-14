@@ -4,6 +4,7 @@ require_once 'config/database.php';
 require_once 'includes/address-helpers.php';
 require_once 'includes/orders.php'; // shared status + stock rules
 require_once 'includes/activity.php'; // activity_log()
+require_once 'includes/csrf.php';
 ensureOrderShippingColumns($pdo);
 
 // Check if user is logged in and is an admin
@@ -24,7 +25,10 @@ if ($order_id <= 0) {
 $allowed_statuses = ['pending', 'processing', 'shipped', 'completed', 'cancelled'];
 
 // Reject an unknown status before touching the database (strict in_array = exact text match only)
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($_POST['status'] ?? '', $allowed_statuses, true)) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !csrf_valid()) {
+    // The form carries a CSRF token, so another website can't submit it for a signed-in admin
+    $error_message = "Your session expired. Please check the changes and press Save again.";
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($_POST['status'] ?? '', $allowed_statuses, true)) {
     $error_message = "Invalid order status. Please choose Pending, Processing, Shipped, Completed or Cancelled.";
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // Handle form submission (the status was checked above)
@@ -97,6 +101,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($_POST['status'] ?? '', $
         activity_log($pdo, 'order.edit', 'order', $order_id,
             'Total ₹' . number_format((float) $total_amount, 2) . ' · status ' . order_status_info($status)['badge']);
         $pdo->commit();
+        if ($old_status !== $status) { require_once 'includes/mailer.php'; mailer_send_order_status($pdo, $order_id, $status, 'admin'); } // status email to the buyer, sent after the page is done
         $_SESSION['success_message'] = "Order updated successfully!";
         // order-details.php shows ?success=... messages, so the admin sees that the save worked
         header('Location: order-details.php?id=' . $order_id . '&success=' . urlencode('Order updated successfully!'));
@@ -359,6 +364,7 @@ try {
             <?php endif; ?>
 
             <form method="POST" action="">
+                <?php echo csrf_field(); ?>
                 <!-- Order Information -->
                 <div class="order-info">
                     <div class="info-card">

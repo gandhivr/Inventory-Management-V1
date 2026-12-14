@@ -10,7 +10,7 @@
  */
 session_start();
 require_once 'config/database.php';
-require_once 'config/email-sendgrid.php';
+require_once 'includes/mailer.php'; // order emails (sent after the page is done, see includes/mailer.php)
 require_once 'includes/address-helpers.php';
 require_once 'includes/store.php';
 require_once 'includes/orders.php';
@@ -129,32 +129,9 @@ if ($is_post) {
                 }
             }
 
-            // Emails to the buyer, the admin and each seller (skipped when email isn't set up)
-            try {
-                $order_details = [
-                    'buyer_name' => $buyer_user['name'] ?: $buyer_user['username'],
-                    'buyer_email' => $buyer_user['email'],
-                    'shipping_name' => $shipping_name,
-                    'shipping_phone' => $shipping_phone,
-                    'shipping_address' => $shipping_address,
-                    'delivery_notes' => $delivery_notes,
-                    'total_amount' => $result['total'],
-                    'items' => [],
-                ];
-                $supplier_items = [];
-                foreach ($result['items'] as $line) {
-                    $row = ['name' => $line['name'], 'quantity' => $line['quantity'], 'price' => $line['price']];
-                    $order_details['items'][] = $row;
-                    $supplier_items[$line['supplier_id']][] = $row;
-                }
-                sendOrderConfirmationToBuyer($order_id, $order_details);
-                sendOrderNotificationToAdmin($order_id, $order_details);
-                foreach ($supplier_items as $supplier_id => $rows) {
-                    sendOrderNotificationToSupplier($order_id, $supplier_id, $rows, $order_details);
-                }
-            } catch (Throwable $e) {
-                error_log('Email notification error: ' . $e->getMessage());
-            }
+            // Order confirmation to the buyer + "new order" email to each seller (only their items).
+            // The order is already saved: the emails are queued and sent after the page is done.
+            mailer_send_order_placed($pdo, $order_id);
 
             header('Location: order-success.php?order_id=' . $order_id);
             exit();

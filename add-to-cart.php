@@ -40,6 +40,17 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     exit();
 }
 
+// Security: the Add to cart / Buy now forms carry this session's CSRF token, so another website
+// cannot fill a shopper's cart (or start a "Buy now") behind their back.
+if (!csrf_valid()) {
+    $msg = 'Your session expired. Please refresh the page and try again.';
+    if ($ajax) {
+        cart_json(['ok' => false, 'message' => $msg], 403);
+    }
+    header('Location: product-list.php?error=' . urlencode($msg));
+    exit();
+}
+
 $product_id = (isset($_POST['product_id']) && is_scalar($_POST['product_id'])) ? (int) $_POST['product_id'] : 0;
 $quantity = (isset($_POST['quantity']) && is_scalar($_POST['quantity'])) ? (int) $_POST['quantity'] : 1;
 $return = store_safe_return(isset($_POST['return']) && is_string($_POST['return']) ? $_POST['return'] : '');

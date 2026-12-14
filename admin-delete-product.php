@@ -78,6 +78,14 @@ try {
         exit();
     }
 
+    // Products that were ever ordered stay (deleting them would also delete past order lines)
+    $used = $pdo->prepare('SELECT COUNT(*) FROM order_items WHERE product_id = ?');
+    $used->execute([$product_id]);
+    if ((int) $used->fetchColumn() > 0) {
+        header('Location: manage-products.php?error=' . urlencode('This product appears in past orders, so it cannot be deleted forever.'));
+        exit();
+    }
+
     // Second prepared statement for product deletion
     $stmt = $pdo->prepare("DELETE FROM products WHERE id = ?");
     $stmt->execute([$product_id]);

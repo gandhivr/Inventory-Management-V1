@@ -989,6 +989,7 @@ try {
 
                 <!-- Enhanced Update Form -->
                 <form action="update-product-action.php" method="POST" enctype="multipart/form-data" novalidate id="updateProductForm">
+                    <?php echo csrf_field(); ?>
                     <input type="hidden" name="product_id" value="<?php echo $product['id']; ?>">
                     
                     <div class="form-group">

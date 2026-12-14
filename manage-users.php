@@ -10,6 +10,7 @@ session_start();
 require_once 'config/database.php';
 require_once 'includes/address-helpers.php';
 require_once 'includes/activity.php'; // activity_log()
+require_once 'includes/csrf.php';
 
 // Check if user is logged in and has admin privileges
 // Only admin users should be able to manage other users
@@ -21,6 +22,14 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
 }
 
 // Handle Add New User
+// The add and edit forms carry a CSRF token, so another website can't submit them for a signed-in admin
+if ((isset($_POST['add_user']) || isset($_POST['update_user'])) && !csrf_valid()) {
+    $_SESSION['message'] = 'Your session expired. Please try again.';
+    $_SESSION['msg_type'] = 'danger';
+    header('Location: manage-users.php');
+    exit();
+}
+
 if (isset($_POST['add_user'])) {
     $name = trim($_POST['name']);
     $username = trim($_POST['username']);
@@ -362,10 +371,10 @@ try {
         <!-- Display success/error messages stored in session -->
         <?php if (isset($_SESSION['message'])): ?>
             <!-- Bootstrap alert component with dynamic styling based on message type -->
-            <div class="alert alert-<?php echo $_SESSION['msg_type']; ?> alert-dismissible fade show" role="alert">
+            <div class="alert alert-<?php echo in_array($_SESSION['msg_type'] ?? '', ['success', 'danger', 'warning', 'info'], true) ? $_SESSION['msg_type'] : 'info'; ?> alert-dismissible fade show" role="alert">
                 <?php 
                 // Display message and immediately clear from session to prevent re-display
-                echo $_SESSION['message']; 
+                echo htmlspecialchars((string) $_SESSION['message'], ENT_QUOTES, 'UTF-8'); 
                 unset($_SESSION['message']); // Clear message
                 unset($_SESSION['msg_type']); // Clear message type
                 ?>
@@ -537,19 +546,9 @@ try {
                                                         <?php if ($show_inactive): ?>
                                                             <!-- Actions for inactive users -->
                                                             <!-- Reactivate user button -->
-                                                            <a href="delete-user.php?restore=<?php echo $user['id']; ?>" 
-                                                               class="btn btn-sm btn-success" 
-                                                               onclick="return confirm('Are you sure you want to reactivate this user?')"
-                                                               title="Reactivate User">
-                                                                <i class="fas fa-user-check"></i>
-                                                            </a>
+                                                            <form method="POST" action="delete-user.php" class="d-inline" onsubmit="return confirm('Are you sure you want to reactivate this user?')"><?php echo csrf_field(); ?><input type="hidden" name="user_action" value="restore"><input type="hidden" name="user_id" value="<?php echo (int) $user['id']; ?>"><button type="submit" class="btn btn-sm btn-success" title="Reactivate User"><i class="fas fa-user-check"></i></button></form>
                                                             <!-- Permanently delete user button -->
-                                                            <a href="delete-user.php?hard_delete=<?php echo $user['id']; ?>" 
-                                                               class="btn btn-sm btn-danger" 
-                                                               onclick="return confirm('Are you sure you want to PERMANENTLY delete this user? This action cannot be undone and will remove all associated data!')"
-                                                               title="Permanently Delete">
-                                                                <i class="fas fa-times"></i>
-                                                            </a>
+                                                            <form method="POST" action="delete-user.php" class="d-inline" onsubmit="return confirm('Are you sure you want to PERMANENTLY delete this user? This action cannot be undone and will remove all associated data!')"><?php echo csrf_field(); ?><input type="hidden" name="user_action" value="hard_delete"><input type="hidden" name="user_id" value="<?php echo (int) $user['id']; ?>"><button type="submit" class="btn btn-sm btn-danger" title="Permanently Delete"><i class="fas fa-times"></i></button></form>
                                                         <?php else: ?>
                                                             <!-- Actions for active users -->
                                                             <!-- Edit user button (triggers JavaScript modal) -->
@@ -572,19 +571,9 @@ try {
                                                                 <i class="fas fa-edit"></i>
                                                             </button>
                                                             <!-- Deactivate user button -->
-                                                            <a href="delete-user.php?soft_delete=<?php echo $user['id']; ?>" 
-                                                               class="btn btn-sm btn-warning" 
-                                                               onclick="return confirm('Are you sure you want to deactivate this user?')"
-                                                               title="Deactivate User">
-                                                                <i class="fas fa-ban"></i>
-                                                            </a>
+                                                            <form method="POST" action="delete-user.php" class="d-inline" onsubmit="return confirm('Are you sure you want to deactivate this user?')"><?php echo csrf_field(); ?><input type="hidden" name="user_action" value="soft_delete"><input type="hidden" name="user_id" value="<?php echo (int) $user['id']; ?>"><button type="submit" class="btn btn-sm btn-warning" title="Deactivate User"><i class="fas fa-ban"></i></button></form>
                                                             <!-- Delete user button -->
-                                                            <a href="delete-user.php?hard_delete=<?php echo $user['id']; ?>" 
-                                                               class="btn btn-sm btn-danger" 
-                                                               onclick="return confirm('Are you sure you want to permanently delete this user? This action cannot be undone!')"
-                                                               title="Delete User">
-                                                                <i class="fas fa-trash"></i>
-                                                            </a>
+                                                            <form method="POST" action="delete-user.php" class="d-inline" onsubmit="return confirm('Are you sure you want to permanently delete this user? This action cannot be undone!')"><?php echo csrf_field(); ?><input type="hidden" name="user_action" value="hard_delete"><input type="hidden" name="user_id" value="<?php echo (int) $user['id']; ?>"><button type="submit" class="btn btn-sm btn-danger" title="Delete User"><i class="fas fa-trash"></i></button></form>
                                                         <?php endif; ?>
                                                     <?php else: ?>
                                                         <!-- Current user indicator - prevents self-modification -->
@@ -612,6 +601,7 @@ try {
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <form method="POST">
+                    <?php echo csrf_field(); ?>
                     <div class="modal-body">
                         <div class="row">
                             <div class="col-md-6">
@@ -696,6 +686,7 @@ try {
                 </div>
                 <!-- Form for user editing -->
                 <form method="POST">
+                    <?php echo csrf_field(); ?>
                     <div class="modal-body">
                         <!-- Hidden field for user ID -->
                         <input type="hidden" name="user_id" id="edit_user_id">

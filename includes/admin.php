@@ -113,6 +113,12 @@ function admin_review_seller(PDO $pdo, $seller_id, $decision, $note)
         return [false, 'Could not save the decision. Please try again.'];
     }
 
+    // The decision is saved: tell the seller (approved / rejected with the reason). 'pending' sends nothing.
+    if ($new !== 'pending') {
+        require_once __DIR__ . '/mailer.php';
+        mailer_send_seller_review($pdo, (int) $seller['id'], $new, $note);
+    }
+
     $messages = [
         'approved' => $seller['store_name'] . ' is approved. Its products are now in the shop.',
         'rejected' => $seller['store_name'] . ' was rejected. Its products stay out of the shop.',

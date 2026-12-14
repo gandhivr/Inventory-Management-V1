@@ -358,8 +358,12 @@ $footer_categories = $categories;
                                         <td class="c-actions">
                                             <div class="sp-row-actions">
                                                 <a href="update-product.php?id=<?php echo $pid; ?>" class="st-btn st-btn-sm st-btn-outline" aria-describedby="pn-<?php echo $pid; ?>"><i class="fas fa-pen"></i> Edit</a>
-                                                <a href="delete-product.php?id=<?php echo $pid; ?>" class="st-btn st-btn-sm st-btn-danger" aria-describedby="pn-<?php echo $pid; ?>"
-                                                   onclick="return confirm('Remove this product from your shop? An admin can restore it later.');"><i class="fas fa-trash"></i><span class="st-sr"> Delete</span></a>
+                                                <form method="POST" action="delete-product.php" style="display:contents"
+                                                      onsubmit="return confirm('Remove this product from your shop? An admin can restore it later.');">
+                                                    <?php echo csrf_field(); ?>
+                                                    <input type="hidden" name="id" value="<?php echo $pid; ?>">
+                                                    <button type="submit" class="st-btn st-btn-sm st-btn-danger" aria-describedby="pn-<?php echo $pid; ?>"><i class="fas fa-trash"></i><span class="st-sr"> Delete</span></button>
+                                                </form>
                                             </div>
                                         </td>
                                     </tr>

@@ -381,6 +381,7 @@ function ad_waiting($created_at)
                             <a href="analytics.php"><i class="fas fa-chart-pie"></i> Analytics</a>
                             <a href="export-reports-csv.php"><i class="fas fa-file-csv"></i> Reports (CSV)</a>
                             <a href="admin-activity.php"><i class="fas fa-clock-rotate-left"></i> Activity log</a>
+                            <a href="admin-emails.php"><i class="fas fa-envelope"></i> Emails</a>
                         </div>
                     </section>
                 </div>

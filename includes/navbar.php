@@ -148,6 +148,7 @@ if (!$ec_logged_in) {
         ['href' => 'reports.php',         'label' => 'Reports',   'icon' => 'fa-file-alt'],
         ['href' => 'analytics.php',       'label' => 'Analytics', 'icon' => 'fa-chart-pie'],
         ['href' => 'admin-activity.php',  'label' => 'Activity',  'icon' => 'fa-history'],
+        ['href' => 'admin-emails.php',    'label' => 'Emails',    'icon' => 'fa-envelope'],
     ];
 }
 ?>

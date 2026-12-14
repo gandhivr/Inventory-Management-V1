@@ -208,6 +208,7 @@ $meta_desc = $product ? mb_substr(trim(preg_replace('/\s+/', ' ', (string) $prod
                             <?php else: ?>
                                 <?php /* data-add-to-cart: js/store.js adds the chosen quantity without reloading; "Buy now" still posts normally */ ?>
                                 <form action="add-to-cart.php" method="POST" class="pd-buy" data-add-to-cart>
+                                    <?php echo csrf_field(); ?>
                                     <input type="hidden" name="product_id" value="<?php echo $pid; ?>">
                                     <input type="hidden" name="return" value="<?php echo store_e($return_url); ?>">
                                     <div class="qty" data-qty>

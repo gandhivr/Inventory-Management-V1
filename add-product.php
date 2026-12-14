@@ -10,6 +10,15 @@ if (!isset($_SESSION['user_id']) || ($_SESSION['role'] !== 'supplier' && $_SESSI
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Security: only accept the form from our own page (CSRF token). When the photo is bigger
+    // than the server allows, PHP drops every field, so the token is missing too: say that instead.
+    if (!csrf_valid()) {
+        $too_big = empty($_POST) && (int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 0;
+        header('Location: add-product.php?error=' . urlencode($too_big
+            ? 'The photo is too big to upload. Please choose a smaller image.'
+            : 'Your session expired. Please fill in the form and try again.'));
+        exit();
+    }
     // ?? '' avoids the PHP 8.1+ "Deprecated: trim(): Passing null" message when a field is missing
     // (for example when the upload was too big); empty values are rejected by the validation below
     $name = trim($_POST['name'] ?? '');
@@ -235,6 +244,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <?php endif; ?>
 
                 <form action="add-product.php" method="POST" enctype="multipart/form-data" class="product-form">
+                    <?php echo csrf_field(); ?>
                     <div class="form-group">
                         <label for="name">Product Name *</label>
                         <input type="text" id="name" name="name" required>

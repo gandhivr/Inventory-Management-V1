@@ -4,6 +4,7 @@
 // prices, and an admin can restore it from Manage Products. The photo is kept for the same reason.
 session_start();
 require_once 'config/database.php';
+require_once 'includes/csrf.php';
 
 // Check if user is logged in and is a supplier
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'supplier') {
@@ -11,7 +12,15 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'supplier') {
     exit();
 }
 
-$product_id = isset($_GET['id']) ? intval($_GET['id']) : 0;
+// Security: deleting only works from the Delete button (a POST form with this session's token).
+// A plain link such as delete-product.php?id=5 - for example hidden in an image on another
+// site - changes nothing.
+if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !csrf_valid()) {
+    header('Location: product-list.php?error=' . urlencode('Please use the Delete button to remove a product.'));
+    exit();
+}
+
+$product_id = isset($_POST['id']) ? intval($_POST['id']) : 0;
 
 if ($product_id <= 0) {
     header('Location: product-list.php');

@@ -22,9 +22,27 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
     exit();
 }
 
+// Deactivate, delete and restore come from the buttons on manage-users.php as a POST with a CSRF token.
+// (They used to be plain links, so any other website could trigger them for a signed-in admin.)
+require_once 'includes/csrf.php';
+$du_action = '';
+$du_id = 0;
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_valid()) {
+    $du_action = (isset($_POST['user_action']) && is_string($_POST['user_action'])) ? $_POST['user_action'] : '';
+    $du_id = (isset($_POST['user_id']) && is_scalar($_POST['user_id'])) ? (int) $_POST['user_id'] : 0;
+}
+if ($du_action === '' || $du_id <= 0) {
+    $_SESSION['message'] = ($_SERVER['REQUEST_METHOD'] === 'POST')
+        ? 'Your session expired. Please try again.'
+        : 'Please use the buttons on this page to deactivate, delete or restore a user.';
+    $_SESSION['msg_type'] = 'warning';
+    header('Location: manage-users.php');
+    exit();
+}
+
 // Handle Soft Delete User (deactivate account)
-if (isset($_GET['soft_delete'])) {
-    $user_id = $_GET['soft_delete'];
+if ($du_action === 'soft_delete') {
+    $user_id = $du_id;
     
     // Prevent admin from deleting themselves
     if ($user_id == $_SESSION['user_id']) {
@@ -63,8 +81,20 @@ if (isset($_GET['soft_delete'])) {
 }
 
 // Handle Hard Delete User (permanently remove from database)
-if (isset($_GET['hard_delete'])) {
-    $user_id = $_GET['hard_delete'];
+if ($du_action === 'hard_delete') {
+    $user_id = $du_id;
+
+    // Deleting an account also deletes its orders and products (database cascade), which would
+    // erase sales history and revenue. Accounts with any order history can only be deactivated.
+    $hist = $pdo->prepare("SELECT (SELECT COUNT(*) FROM orders WHERE user_id = ?)
+                                 + (SELECT COUNT(*) FROM order_items oi JOIN products p ON p.id = oi.product_id WHERE p.supplier_id = ?)");
+    $hist->execute([$user_id, $user_id]);
+    if ((int) $hist->fetchColumn() > 0) {
+        $_SESSION['message'] = 'This account has order history, so it cannot be deleted forever (that would erase past orders and sales). Deactivate it instead.';
+        $_SESSION['msg_type'] = 'warning';
+        header('Location: manage-users.php');
+        exit();
+    }
     
     // Prevent admin from deleting themselves
     if ($user_id == $_SESSION['user_id']) {
@@ -172,8 +202,8 @@ if (isset($_GET['hard_delete'])) {
 }
 
 // Handle Restore User (reactivate deactivated account)
-if (isset($_GET['restore'])) {
-    $user_id = $_GET['restore'];
+if ($du_action === 'restore') {
+    $user_id = $du_id;
     
     try {
         // Reactivate user by setting status back to 'active'

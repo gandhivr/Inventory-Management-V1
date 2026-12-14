@@ -14,6 +14,11 @@ if (!isset($_SESSION['user_id']) || ($_SESSION['role'] !== 'supplier' && $_SESSI
 
 // Check $_SERVER superglobal for request method
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Security: the request must carry this session's CSRF token
+    if (!csrf_valid()) {
+        header('Location: add-product.php?error=' . urlencode('Your session expired. Please fill in the form and try again.'));
+        exit();
+    }
     
     // Extract data from $_POST superglobal and sanitize
     // ?? '' gives an empty string when a field is missing (for example when the upload was too big),

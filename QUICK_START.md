@@ -19,19 +19,19 @@
 **Option B: Manual Setup**
 1. Open phpMyAdmin (`http://localhost/phpmyadmin`)
 2. Create a new database named `inventory_management`
-3. Import the file `database/schema.sql`
+3. Import the file `database/inventory_management.sql`
 
 ### Step 3: Start Using the System
 1. Go to: `http://localhost/your-project-folder/index.php`
 2. **Login as Admin:**
    - Username: `admin`
-   - Password: `admin123`
+   - Password: open the login page on `localhost` - the demo password is shown there (it is never shown on a live site)
 3. **Or Register** as a new Supplier or Buyer
 
 ## 🔧 Troubleshooting
 
 ### If you can't login/register:
-1. Run `http://localhost/your-project-folder/test-connection.php` to check database connection
+1. Open `http://localhost/phpmyadmin` and check the `inventory_management` database has its tables
 2. Make sure MySQL is running
 3. Check that the database `inventory_management` exists
 
@@ -48,7 +48,7 @@
 
 ### Admin Account
 - **Username:** admin
-- **Password:** admin123
+- **Password:** shown on the login page on localhost only. **Change it before going live.**
 - **Access:** Full system control
 
 ### Create Your Own Accounts
@@ -103,7 +103,7 @@ inventory-management-system/
 - [ ] Apache and MySQL services are started
 - [ ] Database `inventory_management` exists
 - [ ] Can access `http://localhost/your-project-folder/`
-- [ ] Can login with admin/admin123
+- [ ] Can login as admin (password shown on the localhost login page)
 - [ ] Can register new accounts
 
 **Happy coding! 🎉**

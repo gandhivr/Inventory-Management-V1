@@ -123,6 +123,11 @@ try {
         activity_log($pdo, 'order.status', 'order', $order_id,
             order_status_info(seller_status($order['status']))['badge'] . ' → ' . order_status_info($status)['badge']);
         $pdo->commit();
+        if ((string) $order['status'] !== $status) {
+            // Tell the buyer (Processing / Shipped / Delivered / Cancelled); sent after the response is done
+            require_once 'includes/mailer.php';
+            mailer_send_order_status($pdo, $order_id, $status, $role);
+        }
     } else {
         $pdo->rollBack();
     }

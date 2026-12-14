@@ -10,6 +10,7 @@
 
 session_start();
 require_once 'config/database.php';
+require_once 'includes/csrf.php';
 
 // Security: Only allow admin access
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
@@ -20,7 +21,9 @@ $results = [];
 $errors = [];
 
 // Check if form was submitted
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['fix_paths'])) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['fix_paths']) && !csrf_valid()) {
+    $errors[] = 'Your session expired. Please press the button again.';
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['fix_paths'])) {
     try {
         // Get all products with images
         $stmt = $pdo->query("SELECT id, name, image, image_path FROM products WHERE image IS NOT NULL OR image_path IS NOT NULL");
@@ -144,6 +147,7 @@ $dir_writable = is_writable($upload_dir);
         <?php endif; ?>
 
         <form method="POST" class="mb-4">
+                <?php echo csrf_field(); ?>
             <button type="submit" name="fix_paths" class="btn btn-primary btn-lg">
                 <i class="fas fa-wrench"></i> Scan & Fix Image Paths
             </button>

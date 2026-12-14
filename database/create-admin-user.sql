@@ -3,7 +3,8 @@
 -- =====================================================
 -- This script creates the main admin user after database cleanup
 -- Username: admin
--- Password: admin123
+-- Password: the demo password (shown on the login page on localhost only).
+--           Change it straight after the first sign-in.
 -- =====================================================
 
 -- Insert the main admin user with properly hashed password
@@ -44,7 +45,7 @@ WHERE role = 'admin';
 -- LOGIN CREDENTIALS
 -- =====================================================
 -- Username: admin
--- Password: admin123
+-- Password: the demo password - change it after signing in
 -- Role: admin
 -- Status: active
 -- =====================================================

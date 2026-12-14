@@ -49,10 +49,12 @@ try {
     
     if (!$adminExists) {
         // Create admin user
-        $adminPassword = password_hash('admin123', PASSWORD_DEFAULT);
+        // Random one-time password, shown once (never a fixed password from the docs)
+        $plainAdminPassword = bin2hex(random_bytes(6));
+        $adminPassword = password_hash($plainAdminPassword, PASSWORD_DEFAULT);
         $stmt = $pdo->prepare("INSERT INTO users (username, email, password, role) VALUES (?, ?, ?, ?)");
         $stmt->execute(['admin', 'admin@example.com', $adminPassword, 'admin']);
-        echo "<p>✓ Admin user created (username: admin, password: admin123)</p>";
+        echo "<p>✓ Admin user created (username: admin, password: <code>" . htmlspecialchars($plainAdminPassword) . "</code>) - write this password down now, it is shown only once</p>";
     } else {
         echo "<p>✓ Admin user already exists</p>";
     }
@@ -71,7 +73,7 @@ try {
     echo "<h3 style='color: green;'>Setup completed successfully!</h3>";
     echo "<p><strong>You can now:</strong></p>";
     echo "<ul>";
-    echo "<li>Login as Admin: username = 'admin', password = 'admin123'</li>";
+    echo "<li>Login as Admin (username = 'admin') and change the password straight away</li>";
     echo "<li>Register new Supplier and Buyer accounts</li>";
     echo "<li>Start using the system</li>";
     echo "</ul>";

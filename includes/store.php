@@ -403,6 +403,7 @@ function store_product_card(array $p, $role, $viewer_id, $return_url)
                     <?php /* Always-visible "Add" button next to the price. js/store.js sends it with fetch()
                              (spinner, "Added", photo flies to the cart); without JavaScript it is a normal form post. */ ?>
                     <form action="add-to-cart.php" method="POST" class="pcard-form" data-add-to-cart>
+                        <?php echo csrf_field(); ?>
                         <input type="hidden" name="product_id" value="<?php echo $id; ?>">
                         <input type="hidden" name="quantity" value="1">
                         <input type="hidden" name="return" value="<?php echo store_e($return_url); ?>">
@@ -416,8 +417,12 @@ function store_product_card(array $p, $role, $viewer_id, $return_url)
                 <div class="pcard-manage">
                     <span class="pcard-stockline"><?php echo (int) $p['stock_quantity']; ?> in stock</span>
                     <a href="update-product.php?id=<?php echo $id; ?>" class="st-btn st-btn-sm st-btn-outline"><i class="fas fa-pen"></i> Edit</a>
-                    <a href="delete-product.php?id=<?php echo $id; ?>" class="st-btn st-btn-sm st-btn-danger"
-                       onclick="return confirm('Remove this product from your shop? An admin can restore it later.');"><i class="fas fa-trash"></i> Delete</a>
+                    <form method="POST" action="delete-product.php" style="display:contents"
+                          onsubmit="return confirm('Remove this product from your shop? An admin can restore it later.');">
+                        <?php echo csrf_field(); ?>
+                        <input type="hidden" name="id" value="<?php echo $id; ?>">
+                        <button type="submit" class="st-btn st-btn-sm st-btn-danger"><i class="fas fa-trash"></i> Delete</button>
+                    </form>
                 </div>
             <?php elseif ($role === 'admin'): ?>
                 <div class="pcard-manage">

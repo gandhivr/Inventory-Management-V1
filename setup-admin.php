@@ -61,13 +61,14 @@ require_setup_access();
                 if ($check_stmt->rowCount() > 0) {
                     echo '<div class="alert alert-warning">
                             <i class="fas fa-exclamation-triangle"></i>
-                            Admin user already exists! Try logging in with:<br>
-                            <strong>Username:</strong> admin<br>
-                            <strong>Password:</strong> admin123
+                            An admin account already exists. Sign in with its username (<strong>admin</strong>) and the password you chose.<br>
+                            Forgot it? Reset the <code>password</code> of that user in phpMyAdmin.
                           </div>';
                 } else {
                     // Create admin user
-                    $password = 'admin123';
+                    // A new random password every time (never a fixed one that is printed in the docs).
+                    // It is shown once below: write it down and change it after the first sign-in.
+                    $password = bin2hex(random_bytes(6));
                     $hashed_password = password_hash($password, PASSWORD_DEFAULT);
                     
                     $stmt = $pdo->prepare("
@@ -89,7 +90,7 @@ require_setup_access();
                                 <h5><i class="fas fa-check-circle"></i> Admin Created Successfully!</h5>
                                 <hr>
                                 <strong>Username:</strong> admin<br>
-                                <strong>Password:</strong> admin123<br>
+                                <strong>Password:</strong> <code>' . htmlspecialchars($password) . '</code> <em>(shown only once - write it down now)</em><br>
                                 <strong>Role:</strong> Administrator<br>
                                 <hr>
                                 <a href="login.php" class="btn btn-success btn-sm">Go to Login</a>
@@ -131,7 +132,7 @@ require_setup_access();
                             </div>
                             <div class="col-6">
                                 <strong>Password:</strong><br>
-                                <code>admin123</code>
+                                <small>A random password is made for you and shown once</small>
                             </div>
                         </div>
                         <hr>

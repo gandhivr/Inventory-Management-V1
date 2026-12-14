@@ -156,6 +156,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // This makes all changes permanent in the database
         $pdo->commit();
 
+        // Welcome email (buyer or seller version). Saved now, sent after the page is done; never stops the sign-up.
+        require_once 'includes/mailer.php';
+        mailer_send_welcome($pdo, (int) $user_id);
+
         // Auto-login the user after successful registration
         // Store user information in session for immediate access
         session_regenerate_id(true); // new session id for the new login (stops session fixation)

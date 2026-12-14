@@ -43,6 +43,15 @@ if (!function_exists('delete_product_image_file')) {
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Security: the request must carry this session's CSRF token (see add-product.php)
+    if (!csrf_valid()) {
+        $too_big = empty($_POST) && (int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 0;
+        $back_id = intval($_POST['product_id'] ?? 0);
+        $msg = $too_big ? 'The photo is too big to upload. Please choose a smaller image.'
+                        : 'Your session expired. Please make your changes and save again.';
+        header('Location: ' . ($back_id > 0 ? 'update-product.php?id=' . $back_id . '&' : 'product-list.php?') . 'error=' . urlencode($msg));
+        exit();
+    }
     $product_id = intval($_POST['product_id']);
     // ?? '' avoids the PHP 8.1+ "Deprecated: trim(): Passing null" message when a field is missing;
     // empty values are rejected by the validation below

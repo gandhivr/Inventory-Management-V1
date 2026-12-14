@@ -83,11 +83,31 @@ if (!function_exists('delete_product_image_file')) {
 // Handle Soft Delete Product (marks as deleted but keeps data)
 // Soft delete preserves data for potential recovery and maintains referential integrity
 // This approach is preferred for business applications where data recovery might be needed
+// Delete, delete-forever and restore come from the buttons below as a POST with a CSRF token.
+// (They used to be plain links, so any other website could trigger them for a signed-in admin.)
+$mp_action = '';
+$mp_id = 0;
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['product_action'])) {
+    if (!csrf_valid()) {
+        $_SESSION['message'] = 'Your session expired. Please try again.';
+        $_SESSION['msg_type'] = 'danger';
+        header('Location: manage-products.php');
+        exit();
+    }
+    $mp_action = is_string($_POST['product_action']) ? $_POST['product_action'] : '';
+    $mp_id = (isset($_POST['product_id']) && is_scalar($_POST['product_id'])) ? (int) $_POST['product_id'] : 0;
+} elseif (isset($_GET['soft_delete']) || isset($_GET['hard_delete']) || isset($_GET['restore'])) {
+    // An old-style link: change nothing
+    $_SESSION['message'] = 'Please use the buttons on this page to delete or restore a product.';
+    $_SESSION['msg_type'] = 'warning';
+    header('Location: manage-products.php');
+    exit();
+}
 //The line if (isset($_GET['soft_delete'])) checks if a specific URL parameter named soft_
 // delete exists in the current request.
-if (isset($_GET['soft_delete'])) {
+if ($mp_action === 'soft_delete' && $mp_id > 0) {
     // Get product ID from URL parameter for soft deletion
-    $id = $_GET['soft_delete'];
+    $id = $mp_id;
     try {
         // Update the product to mark it as deleted instead of removing it
         // This preserves data for potential recovery and maintains referential integrity
@@ -128,12 +148,22 @@ if (isset($_GET['soft_delete'])) {
 // Handle Hard Delete Product (permanently removes from database)
 // Hard delete completely removes data and associated files - cannot be recovered
 // Used when permanent deletion is required or for cleaning up soft-deleted items
-if (isset($_GET['hard_delete'])) {
+if ($mp_action === 'hard_delete' && $mp_id > 0) {
     // Get product ID from URL parameter for permanent deletion
     //This condition checks if the hard_delete parameter exists in the URL query string. 
     //$_GET is a predefined associative array that automatically collects all variables
     //  passed to the current script via the HTTP GET method
-    $id = $_GET['hard_delete'];
+    $id = $mp_id;
+    // A product that was ever ordered is part of past orders and sales reports: deleting it forever would
+    // also delete those order lines (database cascade). Such products can only be moved to deleted items.
+    $used = $pdo->prepare('SELECT COUNT(*) FROM order_items WHERE product_id = ?');
+    $used->execute([$id]);
+    if ((int) $used->fetchColumn() > 0) {
+        $_SESSION['message'] = 'This product appears in past orders, so it cannot be deleted forever. Keep it in deleted items instead.';
+        $_SESSION['msg_type'] = 'warning';
+        header('Location: manage-products.php' . ($_POST['from_deleted'] ?? '' ? '?show_deleted=1' : ''));
+        exit();
+    }
     try {
         // Get the image path before permanently deleting the record
         // We need image path to delete the physical file from server
@@ -175,9 +205,9 @@ if (isset($_GET['hard_delete'])) {
 // Restore functionality allows recovery of soft-deleted products
 // This is why soft delete is valuable - provides safety net for accidental deletions
 //This condition checks if the restore parameter exists in the URL query string.
-if (isset($_GET['restore'])) {
+if ($mp_action === 'restore' && $mp_id > 0) {
     // Get product ID from URL parameter for restoration
-    $id = $_GET['restore'];
+    $id = $mp_id;
     try {
         // Restore a soft-deleted product by setting is_deleted back to 0
         // Also clear the deleted_at timestamp to fully restore the record
@@ -208,6 +238,12 @@ if (isset($_GET['restore'])) {
 // Comprehensive product update system with image upload handling
 // Processes form data from edit modal and updates database record
 //this condition checks update_product query has submited via postmethode
+if (isset($_POST['update_product']) && !csrf_valid()) {
+    $_SESSION['message'] = 'Your session expired. Please try again.';
+    $_SESSION['msg_type'] = 'danger';
+    header('Location: manage-products.php');
+    exit();
+}
 if (isset($_POST['update_product'])) {
     // Extract form data from POST request for product update
     $id = $_POST['id']; // Hidden field containing product ID
@@ -645,19 +681,9 @@ $mp_return = $show_hidden ? 'manage-products.php?visibility=hidden' : 'manage-pr
                                                     <?php if ($show_deleted): ?>
                                                         <!-- Actions for deleted products -->
                                                         <!-- Restore button -->
-                                                        <a href="manage-products.php?restore=<?php echo $product['id']; ?>" 
-                                                           class="btn btn-sm btn-success" 
-                                                           onclick="return confirm('Are you sure you want to restore this product?')"
-                                                           title="Restore Product">
-                                                            <i class="fas fa-undo"></i>
-                                                        </a>
+                                                        <form method="POST" action="manage-products.php" class="d-inline" onsubmit="return confirm('Are you sure you want to restore this product?')"><?php echo csrf_field(); ?><input type="hidden" name="product_action" value="restore"><input type="hidden" name="product_id" value="<?php echo (int) $product['id']; ?>"><button type="submit" class="btn btn-sm btn-success" title="Restore Product"><i class="fas fa-undo"></i></button></form>
                                                         <!-- Permanent delete button -->
-                                                        <a href="manage-products.php?hard_delete=<?php echo $product['id']; ?>" 
-                                                           class="btn btn-sm btn-danger" 
-                                                           onclick="return confirm('Are you sure you want to PERMANENTLY delete this product? This action cannot be undone!')"
-                                                           title="Permanently Delete">
-                                                            <i class="fas fa-times"></i>
-                                                        </a>
+                                                        <form method="POST" action="manage-products.php" class="d-inline" onsubmit="return confirm('Are you sure you want to PERMANENTLY delete this product? This action cannot be undone!')"><?php echo csrf_field(); ?><input type="hidden" name="product_action" value="hard_delete"><input type="hidden" name="product_id" value="<?php echo (int) $product['id']; ?>"><button type="submit" class="btn btn-sm btn-danger" title="Permanently Delete"><i class="fas fa-times"></i></button></form>
                                                     <?php else: ?>
                                                         <!-- Actions for active products -->
                                                         <!-- Edit button (triggers JavaScript modal) -->
@@ -696,19 +722,9 @@ $mp_return = $show_hidden ? 'manage-products.php?visibility=hidden' : 'manage-pr
                                                             </details>
                                                         <?php endif; ?>
                                                         <!-- Soft delete button -->
-                                                        <a href="manage-products.php?soft_delete=<?php echo $product['id']; ?>" 
-                                                           class="btn btn-sm btn-warning" 
-                                                           onclick="return confirm('Are you sure you want to soft delete this product? It can be restored later.')"
-                                                           title="Soft Delete (Recoverable)">
-                                                            <i class="fas fa-archive"></i>
-                                                        </a>
+                                                        <form method="POST" action="manage-products.php" class="d-inline" onsubmit="return confirm('Are you sure you want to soft delete this product? It can be restored later.')"><?php echo csrf_field(); ?><input type="hidden" name="product_action" value="soft_delete"><input type="hidden" name="product_id" value="<?php echo (int) $product['id']; ?>"><button type="submit" class="btn btn-sm btn-warning" title="Soft Delete (Recoverable)"><i class="fas fa-archive"></i></button></form>
                                                         <!-- Hard delete button -->
-                                                        <a href="manage-products.php?hard_delete=<?php echo $product['id']; ?>" 
-                                                           class="btn btn-sm btn-danger" 
-                                                           onclick="return confirm('Are you sure you want to PERMANENTLY delete this product? This action cannot be undone!')"
-                                                           title="Permanently Delete">
-                                                            <i class="fas fa-trash"></i>
-                                                        </a>
+                                                        <form method="POST" action="manage-products.php" class="d-inline" onsubmit="return confirm('Are you sure you want to PERMANENTLY delete this product? This action cannot be undone!')"><?php echo csrf_field(); ?><input type="hidden" name="product_action" value="hard_delete"><input type="hidden" name="product_id" value="<?php echo (int) $product['id']; ?>"><button type="submit" class="btn btn-sm btn-danger" title="Permanently Delete"><i class="fas fa-trash"></i></button></form>
                                                     <?php endif; ?>
                                                 </td>
                                             </tr>
@@ -735,6 +751,7 @@ $mp_return = $show_hidden ? 'manage-products.php?visibility=hidden' : 'manage-pr
                 </div>
                 <!-- Form for product editing with file upload capability -->
                 <form method="POST" enctype="multipart/form-data">
+                    <?php echo csrf_field(); ?>
                     <div class="modal-body">
                         <!-- Hidden fields for product ID and current image path -->
                         <input type="hidden" name="id" id="edit_id">

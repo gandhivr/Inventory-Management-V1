@@ -2,6 +2,7 @@
 session_start();
 require_once 'config/database.php';
 require_once 'includes/address-helpers.php';
+require_once 'includes/csrf.php';
 
 // Check if user is logged in and is a supplier
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'supplier') {
@@ -49,6 +50,10 @@ try {
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Security: only save when the form came from this page (CSRF token)
+    if (!csrf_valid()) {
+        $errors[] = 'Your session expired. Please check your details and press Save again.';
+    }
     $full_name = trim($_POST['name'] ?? '');
     $username = trim($_POST['username'] ?? '');
     $email = trim($_POST['email'] ?? '');
@@ -261,6 +266,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <?php endif; ?>
 
                     <form method="POST" style="margin-top: 1rem;">
+                        <?php echo csrf_field(); ?>
                         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
                             <div class="form-group">
                                 <label for="company_name">Store / Company Name:</label>
