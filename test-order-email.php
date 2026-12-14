@@ -4,6 +4,10 @@
  * Simulates sending order emails to check if they work
  */
 
+// Developer page: opening it sends real emails, so only logged-in admins may open it
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 require_once 'config/database.php';
 require_once 'config/email-sendgrid.php';
 

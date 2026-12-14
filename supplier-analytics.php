@@ -1,6 +1,8 @@
 <?php
 session_start();
 require_once 'config/database.php';
+// Shared report queries (the CSV / PDF exports use the same functions)
+require_once 'includes/report-data.php';
 
 // Check if user is logged in and is a supplier
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'supplier') {
@@ -8,119 +10,29 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'supplier') {
     exit();
 }
 
-$supplier_id = $_SESSION['user_id'];
+$supplier_id = (int) $_SESSION['user_id'];
 
-// Get date range from request or default to last 90 days (extended range)
-$start_date = isset($_GET['start_date']) ? $_GET['start_date'] : date('Y-m-d', strtotime('-90 days'));
-$end_date = isset($_GET['end_date']) ? $_GET['end_date'] : date('Y-m-d', strtotime('+1 day')); // Include today
+// Report period (default: last 90 days up to today, both days included).
+// report_dates() only accepts real Y-m-d dates, so nothing else from the URL reaches the page.
+[$start_date, $end_date] = report_dates($pdo, 90);
+// Escaped copies for HTML attributes and links
+$start_attr = htmlspecialchars($start_date, ENT_QUOTES, 'UTF-8');
+$end_attr = htmlspecialchars($end_date, ENT_QUOTES, 'UTF-8');
 
+// Only this seller's own items are counted (an order can contain items from several sellers).
+// Revenue = delivered (completed) orders.
 try {
-    // Supplier's Product Performance - Fixed to show all orders, not just completed
-    $product_performance = $pdo->prepare("
-        SELECT 
-            p.id,
-            p.name,
-            p.price,
-            p.stock_quantity,
-            COALESCE(SUM(CASE WHEN o.status = 'completed' THEN oi.quantity ELSE 0 END), 0) as total_sold,
-            COALESCE(SUM(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price ELSE 0 END), 0) as total_revenue,
-            COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN oi.order_id END) as order_count,
-            COUNT(DISTINCT oi.order_id) as total_orders,
-            p.created_at
-        FROM products p
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id
-        WHERE p.supplier_id = ? AND p.is_deleted = 0
-        GROUP BY p.id
-        ORDER BY total_revenue DESC
-    ");
-    $product_performance->execute([$supplier_id]);
-    $products = $product_performance->fetchAll(PDO::FETCH_ASSOC);
+    // Monthly sales trend, last 12 calendar months
+    $monthly_data = report_seller_monthly($pdo, $supplier_id, 12);
 
-    // Monthly Sales Trend - Fixed to show all orders with status breakdown
-    $monthly_sales = $pdo->prepare("
-        SELECT 
-            DATE_FORMAT(o.created_at, '%Y-%m') as month,
-            COUNT(DISTINCT o.id) as orders,
-            COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN o.id END) as completed_orders,
-            SUM(CASE WHEN o.status = 'completed' THEN oi.quantity ELSE 0 END) as items_sold,
-            SUM(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price ELSE 0 END) as revenue
-        FROM orders o
-        JOIN order_items oi ON o.id = oi.order_id
-        JOIN products p ON oi.product_id = p.id
-        WHERE p.supplier_id = ? 
-        AND o.created_at >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
-        GROUP BY DATE_FORMAT(o.created_at, '%Y-%m')
-        ORDER BY month ASC
-    ");
-    $monthly_sales->execute([$supplier_id]);
-    $monthly_data = $monthly_sales->fetchAll(PDO::FETCH_ASSOC);
+    // Summary for the period (product counts are current stock, not dated)
+    $summary = report_seller_summary($pdo, $supplier_id, $start_date, $end_date);
 
-    // Summary Statistics - Fixed to show all products and all orders
-    $summary_stats = $pdo->prepare("
-        SELECT 
-            -- Product counts (not affected by date range)
-            (SELECT COUNT(*) FROM products WHERE supplier_id = ? AND is_deleted = 0) as total_products,
-            (SELECT COUNT(*) FROM products WHERE supplier_id = ? AND is_deleted = 0 AND stock_quantity > 0) as in_stock_products,
-            (SELECT COUNT(*) FROM products WHERE supplier_id = ? AND is_deleted = 0 AND stock_quantity = 0) as out_of_stock_products,
-            
-            -- Order and sales data (filtered by date range but includes all statuses)
-            COUNT(DISTINCT o.id) as total_orders,
-            COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN o.id END) as completed_orders,
-            COUNT(DISTINCT CASE WHEN o.status = 'pending' THEN o.id END) as pending_orders,
-            COUNT(DISTINCT CASE WHEN o.status = 'cancelled' THEN o.id END) as cancelled_orders,
-            COALESCE(SUM(CASE WHEN o.status = 'completed' THEN oi.quantity ELSE 0 END), 0) as total_items_sold,
-            COALESCE(SUM(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price ELSE 0 END), 0) as total_revenue,
-            COALESCE(AVG(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price END), 0) as avg_order_value
-        FROM products p
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id AND o.created_at BETWEEN ? AND ?
-        WHERE p.supplier_id = ? AND p.is_deleted = 0
-    ");
-    $summary_stats->execute([$supplier_id, $supplier_id, $supplier_id, $start_date, $end_date, $supplier_id]);
-    $summary = $summary_stats->fetch(PDO::FETCH_ASSOC);
+    // Top selling products in the period
+    $top_selling = report_seller_top_products($pdo, $supplier_id, $start_date, $end_date, 10);
 
-    // Top Selling Products - Fixed to show all orders in date range
-    $top_products = $pdo->prepare("
-        SELECT 
-            p.name,
-            p.price,
-            SUM(CASE WHEN o.status = 'completed' THEN oi.quantity ELSE 0 END) as quantity_sold,
-            SUM(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price ELSE 0 END) as revenue,
-            COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN oi.order_id END) as order_count,
-            COUNT(DISTINCT oi.order_id) as total_orders
-        FROM products p
-        JOIN order_items oi ON p.id = oi.product_id
-        JOIN orders o ON oi.order_id = o.id
-        WHERE p.supplier_id = ? 
-        AND o.created_at BETWEEN ? AND ?
-        GROUP BY p.id
-        ORDER BY quantity_sold DESC
-        LIMIT 10
-    ");
-    $top_products->execute([$supplier_id, $start_date, $end_date]);
-    $top_selling = $top_products->fetchAll(PDO::FETCH_ASSOC);
-
-    // Recent Orders
-    $recent_orders = $pdo->prepare("
-        SELECT DISTINCT
-            o.id,
-            o.created_at,
-            o.status,
-            o.total_amount,
-            u.username as buyer_name,
-            COUNT(oi.id) as item_count
-        FROM orders o
-        JOIN order_items oi ON o.id = oi.order_id
-        JOIN products p ON oi.product_id = p.id
-        JOIN users u ON o.user_id = u.id
-        WHERE p.supplier_id = ?
-        GROUP BY o.id
-        ORDER BY o.created_at DESC
-        LIMIT 10
-    ");
-    $recent_orders->execute([$supplier_id]);
-    $recent_orders_data = $recent_orders->fetchAll(PDO::FETCH_ASSOC);
+    // Recent orders; the amount is this seller's share of each order
+    $recent_orders_data = report_seller_recent_orders($pdo, $supplier_id, 10);
 
     // Low Stock Alert
     $low_stock = $pdo->prepare("
@@ -140,7 +52,6 @@ try {
 
 } catch (PDOException $e) {
     $error_message = "Error loading analytics: " . $e->getMessage();
-    $products = [];
     $monthly_data = [];
     $summary = [
         'total_products' => 0,
@@ -165,31 +76,11 @@ try {
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <link rel="stylesheet" href="css/base.css">
-    <link rel="stylesheet" href="css/unified-dashboard.css">
+    <link rel="stylesheet" href="css/base.css?v=4">
+    <link rel="stylesheet" href="css/unified-dashboard.css?v=4">
 </head>
 <body>
-    <nav class="navbar navbar-expand-lg navbar-light navbar-custom mb-4">
-        <div class="container-fluid">
-            <a class="navbar-brand" href="supplier-dashboard.php">
-                <i class="fas fa-chart-line"></i> <strong>Supplier Analytics</strong>
-            </a>
-            <div class="navbar-nav ms-auto">
-                <div class="nav-item dropdown">
-                    <a class="nav-link dropdown-toggle" href="#" id="navbarDropdown" role="button" data-bs-toggle="dropdown">
-                        <i class="fas fa-user-circle"></i> <?php echo htmlspecialchars($_SESSION['username']); ?>
-                    </a>
-                    <ul class="dropdown-menu">
-                        <li><a class="dropdown-item" href="supplier-dashboard.php"><i class="fas fa-tachometer-alt"></i> Dashboard</a></li>
-                        <li><a class="dropdown-item" href="manage-products.php"><i class="fas fa-boxes"></i> Products</a></li>
-                        <li><a class="dropdown-item" href="supplier-orders.php"><i class="fas fa-shopping-cart"></i> Orders</a></li>
-                        <li><hr class="dropdown-divider"></li>
-                        <li><a class="dropdown-item" href="logout.php"><i class="fas fa-sign-out-alt"></i> Logout</a></li>
-                    </ul>
-                </div>
-            </div>
-        </div>
-    </nav>
+    <?php include 'includes/navbar.php'; ?>
 
     <div class="container-fluid">
         <!-- Page Header -->
@@ -208,10 +99,10 @@ try {
                     <form method="GET" class="date-filter">
                         <div class="row g-2">
                             <div class="col-5">
-                                <input type="date" name="start_date" class="form-control" value="<?php echo $start_date; ?>">
+                                <input type="date" name="start_date" class="form-control" value="<?php echo $start_attr; ?>">
                             </div>
                             <div class="col-5">
-                                <input type="date" name="end_date" class="form-control" value="<?php echo $end_date; ?>">
+                                <input type="date" name="end_date" class="form-control" value="<?php echo $end_attr; ?>">
                             </div>
                             <div class="col-2">
                                 <button type="submit" class="btn btn-primary"><i class="fas fa-filter"></i></button>
@@ -224,7 +115,7 @@ try {
 
         <?php if (isset($error_message)): ?>
             <div class="alert alert-danger">
-                <i class="fas fa-exclamation-triangle"></i> <?php echo $error_message; ?>
+                <i class="fas fa-exclamation-triangle"></i> <?php echo htmlspecialchars($error_message); ?>
             </div>
         <?php endif; ?>
 
@@ -242,13 +133,13 @@ try {
                 </div>
             </div>
             <div class="col-lg-2 col-md-4 col-sm-6 mb-3">
-                <div class="stat-card highlight" data-tooltip="Revenue generated in selected period">
+                <div class="stat-card highlight" data-tooltip="Money from your items in delivered (completed) orders in the selected period">
                     <div class="stat-icon revenue">
                         <i class="fas fa-dollar-sign"></i>
                     </div>
                     <div class="stat-info">
                         <h3>₹<?php echo number_format($summary['total_revenue'], 2); ?></h3>
-                        <p>Total Revenue</p>
+                        <p>Total Revenue (delivered orders)</p>
                     </div>
                 </div>
             </div>
@@ -264,7 +155,7 @@ try {
                 </div>
             </div>
             <div class="col-lg-2 col-md-4 col-sm-6 mb-3">
-                <div class="stat-card" data-tooltip="Items sold in selected period">
+                <div class="stat-card" data-tooltip="Your items in delivered orders in the selected period">
                     <div class="stat-icon items">
                         <i class="fas fa-chart-line"></i>
                     </div>
@@ -389,7 +280,8 @@ try {
                                     <th>Order</th>
                                     <th>Buyer</th>
                                     <th>Status</th>
-                                    <th>Amount</th>
+                                    <!-- Your items only; the order can also contain other sellers' items -->
+                                    <th>Your Amount</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -401,12 +293,23 @@ try {
                                         </td>
                                         <td><?php echo htmlspecialchars($order['buyer_name']); ?></td>
                                         <td>
-                                            <span class="badge bg-<?php 
-                                                echo $order['status'] === 'completed' ? 'success' : 
-                                                     ($order['status'] === 'pending' ? 'warning' : 
-                                                      ($order['status'] === 'processing' ? 'info' : 'danger')); 
-                                            ?>">
-                                                <?php echo ucfirst($order['status']); ?>
+                                            <?php
+                                            // One badge colour for each of the 5 order statuses in the database.
+                                            // Before, anything not listed (like 'shipped') fell through to red 'danger',
+                                            // so a shipped order looked like a cancelled one.
+                                            $status_colors = [
+                                                'pending' => 'warning',
+                                                'processing' => 'info',
+                                                'shipped' => 'primary',
+                                                'completed' => 'success',
+                                                'cancelled' => 'danger'
+                                            ];
+                                            // The status column allows NULL, and ucfirst(NULL) prints a "Deprecated" notice,
+                                            // so use an empty string instead and show it as "Unknown" in grey
+                                            $order_status = $order['status'] ?? '';
+                                            ?>
+                                            <span class="badge bg-<?php echo $status_colors[$order_status] ?? 'secondary'; ?>">
+                                                <?php echo $order_status !== '' ? ucfirst($order_status) : 'Unknown'; ?>
                                             </span>
                                         </td>
                                         <td><strong>₹<?php echo number_format($order['total_amount'], 2); ?></strong></td>
@@ -462,10 +365,10 @@ try {
                         <button class="btn btn-outline-primary btn-sm" onclick="window.print()">
                             <i class="fas fa-print"></i> Print Report
                         </button>
-                        <a href="supplier-export-analytics-csv.php?start_date=<?php echo $start_date; ?>&end_date=<?php echo $end_date; ?>" class="btn btn-outline-success btn-sm">
+                        <a href="supplier-export-analytics-csv.php?start_date=<?php echo $start_attr; ?>&end_date=<?php echo $end_attr; ?>" class="btn btn-outline-success btn-sm">
                             <i class="fas fa-file-csv"></i> Export CSV
                         </a>
-                        <a href="supplier-export-analytics-pdf.php?start_date=<?php echo $start_date; ?>&end_date=<?php echo $end_date; ?>" target="_blank" class="btn btn-outline-info btn-sm">
+                        <a href="supplier-export-analytics-pdf.php?start_date=<?php echo $start_attr; ?>&end_date=<?php echo $end_attr; ?>" target="_blank" class="btn btn-outline-info btn-sm">
                             <i class="fas fa-file-pdf"></i> Export PDF
                         </a>
                     </div>

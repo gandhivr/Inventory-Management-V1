@@ -1,665 +1,449 @@
 <?php
-// - SUPPLIERS: View and manage their own products (edit/delete)
-// - BUYERS: Browse all products and add items to shopping cart
-// - ADMINS: View all products with supplier information
-// Features: Role-based queries, image handling, cart integration, CRUD operations
+// Shop page, shared by every role:
+// - BUYERS and GUESTS: browse products that are for sale, filter by category / store / price / stock,
+//   sort, page through results and add to cart (guests sign in first, the item is kept for them)
+// - SUPPLIERS: their own products with Edit / Delete, CSV / PDF export and "Add product"
+// - ADMINS: every product that is not deleted, with Edit / Manage
 session_start();
 require_once 'config/database.php';
+require_once 'includes/store.php';
 
-// Allow guests to browse products, but track if user is logged in
 $is_logged_in = isset($_SESSION['user_id']);
-$user_role = $is_logged_in ? $_SESSION['role'] : 'guest';
-$user_id = $is_logged_in ? $_SESSION['user_id'] : null;
-if ($user_role === 'supplier') {
-    // ===================================================================
-    // SUPPLIER QUERY: Fetch only products owned by this supplier
-    // ===================================================================
-    // Suppliers should only see and manage their own products
-    // This query filters products by supplier_id matching the logged-in user
-    
-    // prepare() creates a prepared statement with placeholder (?)
-    // Prepared statements prevent SQL injection attacks
-    $stmt = $pdo->prepare("
-        SELECT * 
-        FROM products 
-        WHERE supplier_id = ?           -- Filter: Only this supplier's products
-        ORDER BY created_at DESC        -- Sort: Newest products first
-    ");
-    // The ? placeholder is safely replaced with $user_id value
-    $stmt->execute([$user_id]);
-    
-} else {
-    // ===================================================================
-    // BUYER/ADMIN QUERY: Fetch all products with supplier information
-    // ===================================================================
-    // Buyers need to see all available products for shopping
-    // Admins need to see all products for system oversight
-    // This query includes supplier name via LEFT JOIN for display purposes
-    
-    $stmt = $pdo->prepare("
-        SELECT 
-            p.*,                        -- All product columns (id, name, price, etc.)
-            u.username as supplier_name -- Supplier's username for display
-        FROM products p 
-        
-        -- LEFT JOIN: Include supplier information
-        -- LEFT JOIN ensures products appear even if supplier is deleted
-        -- This maintains data integrity and prevents broken displays
-        LEFT JOIN users u ON p.supplier_id = u.id 
-        
-        ORDER BY p.created_at DESC      -- Sort: Newest products first
-    ");
-    $stmt->execute();
+$role = $is_logged_in ? ($_SESSION['role'] ?? 'guest') : 'guest';
+$viewer_id = $is_logged_in ? (int) $_SESSION['user_id'] : 0;
+if (($_SESSION['role'] ?? '') === 'buyer') {
+    store_wishlist_ids($pdo, $viewer_id); // filled hearts on saved products
+}
+$is_shopper = ($role === 'buyer' || $role === 'guest');
+
+/** A text value from the query string (ignores arrays and other tricks). */
+function shop_param($key)
+{
+    return (isset($_GET[$key]) && is_string($_GET[$key])) ? trim($_GET[$key]) : '';
 }
 
-// ===================================================================
-// FETCH RESULTS: Retrieve all products as associative array
-// ===================================================================
-// fetchAll(PDO::FETCH_ASSOC) retrieves all query results
-// FETCH_ASSOC returns array with column names as keys (easier to work with)
-// Example: $product['name'], $product['price'], etc.
+/** A price from the query string, or null when empty / not a number. */
+function shop_price($key)
+{
+    $v = shop_param($key);
+    return ($v !== '' && is_numeric($v) && (float) $v >= 0) ? round((float) $v, 2) : null;
+}
+
+$search = mb_substr(shop_param('search'), 0, 100);
+$supplier_filter = $role === 'supplier' ? 0 : max(0, (int) shop_param('supplier'));
+$category_filter = max(0, (int) shop_param('category'));
+$stock_filter = shop_param('stock');
+$stock_options = $is_shopper ? ['all', 'in_stock'] : ['all', 'in_stock', 'low_stock', 'out_of_stock'];
+if (!in_array($stock_filter, $stock_options, true)) {
+    $stock_filter = 'all';
+}
+$min_price = shop_price('min_price');
+$max_price = shop_price('max_price');
+if ($min_price !== null && $max_price !== null && $min_price > $max_price) {
+    [$min_price, $max_price] = [$max_price, $min_price];
+}
+
+$sold_sql = "(SELECT COALESCE(SUM(oi.quantity), 0) FROM order_items oi JOIN orders o ON o.id = oi.order_id
+              WHERE oi.product_id = p.id AND o.status <> 'cancelled')";
+$sort_options = [
+    'newest'     => ['Newest first', 'p.created_at DESC, p.id DESC'],
+    'popular'    => ['Best selling', "$sold_sql DESC, p.created_at DESC, p.id DESC"],
+    'rating'     => ['Top rated', 'avg_rating IS NULL, avg_rating DESC, review_count DESC, p.id DESC'],
+    'price_asc'  => ['Price: low to high', 'p.price ASC, p.id DESC'],
+    'price_desc' => ['Price: high to low', 'p.price DESC, p.id DESC'],
+    'name_asc'   => ['Name: A to Z', 'p.name ASC, p.id DESC'],
+];
+$sort = shop_param('sort');
+if (!isset($sort_options[$sort])) {
+    $sort = 'newest';
+}
+
+// ---- Which products this role may see at all ----
+$base_where = [];
+$base_params = [];
+if ($role === 'supplier') {
+    $base_where[] = 'p.supplier_id = ? AND COALESCE(p.is_deleted, 0) = 0';
+    $base_params[] = $viewer_id;
+} elseif ($role === 'admin') {
+    $base_where[] = 'COALESCE(p.is_deleted, 0) = 0';
+} else {
+    $base_where[] = STORE_VISIBLE_SQL;
+}
+
+$from_sql = 'FROM products p
+             JOIN users u ON u.id = p.supplier_id
+             LEFT JOIN supplier_profile sp ON sp.user_id = u.id
+             LEFT JOIN categories c ON c.id = p.category_id';
+
+// ---- Filters chosen by the user ----
+$where = $base_where;
+$params = $base_params;
+
+if ($supplier_filter > 0) {
+    $where[] = 'p.supplier_id = ?';
+    $params[] = $supplier_filter;
+}
+if ($category_filter > 0) {
+    $where[] = 'p.category_id = ?';
+    $params[] = $category_filter;
+}
+if ($search !== '') {
+    $like = '%' . addcslashes($search, '%_\\') . '%';
+    $where[] = '(p.name LIKE ? OR p.description LIKE ? OR c.name LIKE ? OR COALESCE(sp.company_name, u.username) LIKE ?)';
+    array_push($params, $like, $like, $like, $like);
+}
+if ($min_price !== null) {
+    $where[] = 'p.price >= ?';
+    $params[] = $min_price;
+}
+if ($max_price !== null) {
+    $where[] = 'p.price <= ?';
+    $params[] = $max_price;
+}
+if ($stock_filter === 'in_stock') {
+    $where[] = 'p.stock_quantity > 0';
+} elseif ($stock_filter === 'low_stock') {
+    $where[] = 'p.stock_quantity > 0 AND p.stock_quantity < 10';
+} elseif ($stock_filter === 'out_of_stock') {
+    $where[] = 'p.stock_quantity <= 0';
+}
+$where_sql = 'WHERE ' . implode(' AND ', $where);
+
+// ---- Count + one page of results ----
+$stmt = $pdo->prepare("SELECT COUNT(*) $from_sql $where_sql");
+$stmt->execute($params);
+$total = (int) $stmt->fetchColumn();
+
+$pages = max(1, (int) ceil($total / STORE_PAGE_SIZE));
+$page = min($pages, max(1, (int) shop_param('page')));
+$offset = ($page - 1) * STORE_PAGE_SIZE;
+
+$stmt = $pdo->prepare(store_product_sql() . " $where_sql ORDER BY {$sort_options[$sort][1]} LIMIT " . STORE_PAGE_SIZE . " OFFSET $offset");
+$stmt->execute($params);
 $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// ---- Sidebar lists (counted inside what this role can see) ----
+$base_where_sql = 'WHERE ' . implode(' AND ', $base_where);
+
+$category_counts = [];
+$stmt = $pdo->prepare("SELECT p.category_id, COUNT(*) FROM products p JOIN users u ON u.id = p.supplier_id $base_where_sql GROUP BY p.category_id");
+$stmt->execute($base_params);
+foreach ($stmt->fetchAll(PDO::FETCH_NUM) as $row) {
+    $category_counts[(int) $row[0]] = (int) $row[1];
+}
+$categories = store_categories($pdo);
+$footer_categories = $categories;
+
+$stores = [];
+if ($role !== 'supplier') {
+    $stmt = $pdo->prepare("SELECT u.id, COALESCE(sp.company_name, u.username) AS store_name, COUNT(*) AS cnt
+                           FROM products p JOIN users u ON u.id = p.supplier_id
+                           LEFT JOIN supplier_profile sp ON sp.user_id = u.id
+                           $base_where_sql
+                           GROUP BY u.id, store_name
+                           ORDER BY store_name");
+    $stmt->execute($base_params);
+    $stores = $stmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
+$category_name = '';
+foreach ($categories as $c) {
+    if ((int) $c['id'] === $category_filter) {
+        $category_name = $c['name'];
+    }
+}
+$store_name = '';
+foreach ($stores as $s) {
+    if ((int) $s['id'] === $supplier_filter) {
+        $store_name = $s['store_name'];
+    }
+}
+
+// ---- Headings ----
+if ($role === 'supplier') {
+    $heading = 'My products';
+} elseif ($category_name !== '') {
+    $heading = $category_name;
+} elseif ($store_name !== '') {
+    $heading = $store_name;
+} elseif ($role === 'admin') {
+    $heading = 'All marketplace products';
+} else {
+    $heading = 'All products';
+}
+$from_n = $total ? $offset + 1 : 0;
+$to_n = $offset + count($products);
+$summary = $total === 0 ? 'No products found'
+    : ($pages > 1 ? "Showing {$from_n}–{$to_n} of {$total} products" : ($total === 1 ? '1 product' : "$total products"));
+if ($search !== '') {
+    $summary .= ' for "' . $search . '"';
+}
+
+// ---- Active filter chips (each link removes one filter) ----
+$current = store_current_url();
+$remove = function (array $keys) use ($current) {
+    $parts = explode('?', $current, 2);
+    $q = [];
+    if (isset($parts[1])) {
+        parse_str($parts[1], $q);
+    }
+    foreach (array_merge($keys, ['page']) as $k) {
+        unset($q[$k]);
+    }
+    return 'product-list.php' . ($q ? '?' . http_build_query($q) : '');
+};
+$chips = [];
+if ($search !== '') {
+    $chips[] = ['"' . $search . '"', $remove(['search'])];
+}
+if ($category_name !== '') {
+    $chips[] = [$category_name, $remove(['category'])];
+}
+if ($store_name !== '') {
+    $chips[] = [$store_name, $remove(['supplier'])];
+}
+if ($min_price !== null || $max_price !== null) {
+    $label = $min_price !== null && $max_price !== null ? store_money($min_price) . ' – ' . store_money($max_price)
+        : ($min_price !== null ? 'From ' . store_money($min_price) : 'Up to ' . store_money($max_price));
+    $chips[] = [$label, $remove(['min_price', 'max_price'])];
+}
+if ($stock_filter !== 'all') {
+    $stock_labels = ['in_stock' => 'In stock', 'low_stock' => 'Low stock', 'out_of_stock' => 'Out of stock'];
+    $chips[] = [$stock_labels[$stock_filter], $remove(['stock'])];
+}
+$has_filters = !empty($chips);
+
+$card_role = $role === 'guest' ? 'guest' : $role;
 ?>
-<!-- ===================================================================
-     HTML DOCUMENT START
-     ===================================================================
-     This section contains the HTML structure and styling for the product list page
-     Features: Responsive design, role-based UI, image handling, form validation -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <!-- CHARACTER ENCODING: UTF-8 for international character support -->
     <meta charset="UTF-8">
-    
-    <!-- RESPONSIVE DESIGN: Viewport settings for mobile compatibility -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    
-    <!-- PAGE TITLE: Displayed in browser tab -->
-    <title>Products - Inventory Management System</title>
-    
-    <!-- EXTERNAL STYLESHEETS: Font Awesome icons and custom CSS -->
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="css/base.css?v=2">
-    <link rel="stylesheet" href="css/unified-dashboard.css?v=2">
-    <link rel="stylesheet" href="css/product-image-fix.css?v=2">
-    <link rel="stylesheet" href="css/image-lightbox.css">
-    <link rel="stylesheet" href="css/product-list-fix.css?v=1">
-    <link rel="stylesheet" href="css/cyberpunk-header.css?v=2">
-    
-    <!-- ===================================================================
-         CUSTOM STYLES: Page-specific CSS for product display
-         ===================================================================
-         Includes: Product cards, image containers, buttons, responsive grid -->
-    <style>
-        /* Product Image Styling */
-        .product-image-container {
-            width: 100% !important;
-            height: 150px !important;
-            max-height: 150px !important;
-            margin-bottom: 1rem !important;
-            border-radius: 8px !important;
-            overflow: hidden !important;
-            position: relative !important;
-            background: #ffffff !important;
-            border: 1px solid rgba(16, 185, 129, 0.2) !important;
-            display: flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-        }
-        
-        .product-image {
-            width: 100% !important;
-            height: 100% !important;
-            max-height: 150px !important;
-            object-fit: cover !important;
-            object-position: center !important;
-            transition: transform 0.3s ease !important;
-        }
-        
-        .product-image:hover {
-            transform: scale(1.05);
-        }
-        
-        .image-placeholder {
-            width: 100%;
-            height: 100%;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            background: linear-gradient(135deg, #1e293b 0%, #334155 100%);
-            color: #10b981;
-            font-size: 1rem;
-            font-weight: 600;
-        }
-        
-        .image-placeholder i {
-            font-size: 3rem;
-            margin-bottom: 0.5rem;
-            opacity: 0.7;
-        }
-        
-        .image-placeholder span {
-            font-size: 0.875rem;
-            opacity: 0.8;
-        }
-        
-        /* Product Card Enhancements */
-        .product-card {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border: 1px solid rgba(16, 185, 129, 0.2) !important;
-            border-radius: 1rem !important;
-            padding: 1.5rem !important;
-            transition: all 0.3s ease !important;
-            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06) !important;
-        }
-        
-        .product-card:hover {
-            transform: translateY(-4px) !important;
-            box-shadow: 0 20px 25px -5px rgba(16, 185, 129, 0.1), 0 10px 10px -5px rgba(16, 185, 129, 0.04) !important;
-            border-color: rgba(16, 185, 129, 0.4) !important;
-        }
-        
-        .product-card h3 {
-            color: #f8fafc !important;
-            font-size: 1.25rem !important;
-            font-weight: 700 !important;
-            margin-bottom: 0.75rem !important;
-        }
-        
-        .product-card p {
-            color: #cbd5e1 !important;
-            font-size: 0.9rem !important;
-            line-height: 1.5 !important;
-            margin-bottom: 0.75rem !important;
-        }
-        
-        .price {
-            color: #10b981 !important;
-            font-size: 1.5rem !important;
-            font-weight: 700 !important;
-            margin-bottom: 0.5rem !important;
-        }
-        
-        .supplier-info {
-            color: #94a3b8 !important;
-            font-size: 0.85rem !important;
-        }
-        
-        .supplier-name {
-            color: #10b981 !important;
-            font-weight: 600 !important;
-        }
-        
-        /* Button Styling */
-        .btn {
-            background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
-            color: white !important;
-            border: none !important;
-            padding: 0.75rem 1.5rem !important;
-            border-radius: 0.5rem !important;
-            font-weight: 600 !important;
-            text-decoration: none !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            gap: 0.5rem !important;
-            transition: all 0.3s ease !important;
-            font-size: 0.875rem !important;
-        }
-        
-        .btn:hover {
-            background: linear-gradient(135deg, #059669 0%, #047857 100%) !important;
-            transform: translateY(-2px) !important;
-            box-shadow: 0 4px 6px -1px rgba(16, 185, 129, 0.4) !important;
-            color: white !important;
-        }
-        
-        .btn-danger {
-            background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%) !important;
-        }
-        
-        .btn-danger:hover {
-            background: linear-gradient(135deg, #dc2626 0%, #b91c1c 100%) !important;
-            box-shadow: 0 4px 6px -1px rgba(239, 68, 68, 0.4) !important;
-        }
-        
-        .btn-success {
-            background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
-        }
-        
-        /* Form Input Styling - Enhanced Visibility */
-        input[type="number"] {
-            background: rgba(16, 185, 129, 0.2) !important;
-            border: 2px solid #10b981 !important;
-            color: #ffffff !important;
-            border-radius: 0.5rem !important;
-            padding: 0.75rem !important;
-            font-size: 1rem !important;
-            font-weight: 700 !important;
-            text-align: center !important;
-            text-shadow: 0 0 10px rgba(255, 255, 255, 0.8) !important;
-            box-shadow: 0 0 15px rgba(16, 185, 129, 0.3) !important;
-        }
-        
-        input[type="number"]:focus {
-            outline: none !important;
-            background: rgba(16, 185, 129, 0.3) !important;
-            border-color: #10b981 !important;
-            color: #ffffff !important;
-            text-shadow: 0 0 15px rgba(255, 255, 255, 1) !important;
-            box-shadow: 0 0 25px rgba(16, 185, 129, 0.6) !important;
-        }
-        
-        /* Out of Stock Styling */
-        .out-of-stock {
-            background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%) !important;
-            color: white !important;
-            padding: 0.75rem 1rem !important;
-            border-radius: 0.5rem !important;
-            text-align: center !important;
-            font-weight: 600 !important;
-            font-size: 0.875rem !important;
-        }
-        
-        /* Page Title Styling */
-        h2 {
-            color: #f8fafc !important;
-            font-size: 2rem !important;
-            font-weight: 700 !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        /* Product Grid */
-        .product-grid {
-            display: grid !important;
-            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)) !important;
-            gap: 2rem !important;
-            margin-top: 2rem !important;
-        }
-        
-        /* Welcome Section */
-        .welcome {
-            text-align: center !important;
-            padding: 4rem 2rem !important;
-            background: rgba(30, 41, 59, 0.95) !important;
-            border-radius: 1rem !important;
-            border: 1px solid rgba(16, 185, 129, 0.2) !important;
-        }
-        
-        .welcome h3 {
-            color: #f8fafc !important;
-            font-size: 1.75rem !important;
-            margin-bottom: 1rem !important;
-        }
-        
-        .welcome p {
-            color: #cbd5e1 !important;
-            font-size: 1.1rem !important;
-        }
-    </style>
+    <title><?php echo store_e($heading); ?> - ProStock</title>
+    <meta name="description" content="Shop products from independent sellers on ProStock. Filter by category, store and price.">
+    <?php store_head_assets(); ?>
 </head>
-<body>
-    <div class="container">
-        <!-- ===================================================================
-             HEADER SECTION: Navigation and branding
-             ===================================================================
-             Provides role-specific navigation menu and user information display -->
-        <header>
-            <div class="container">
-                <!-- SYSTEM BRANDING: Main application title -->
-                <h1>Inventory Management System</h1>
-                
-                <!-- ===================================================================
-                     DYNAMIC NAVIGATION: Role-based menu system
-                     ===================================================================
-                     Navigation links change based on user role to show relevant options
-                     This provides a personalized experience for each user type -->
-                <nav>
-                    <!-- HOME LINK: Available to all users -->
-                    <a href="index.php">Home</a>
-                    
-                    <?php if ($is_logged_in): ?>
-                        <?php 
-                        // ===================================================================
-                        // SUPPLIER NAVIGATION: Links for product management
-                        // ===================================================================
-                        if ($user_role === 'supplier'): ?>
-                            <!-- Dashboard: Supplier's main control panel -->
-                            <a href="supplier-dashboard.php">Dashboard</a>
-                            <!-- Add Product: Create new product listings -->
-                            <a href="add-product.php">Add Product</a>
-                            
-                        <?php 
-                        // ===================================================================
-                        // BUYER NAVIGATION: Links for shopping functionality
-                        // ===================================================================
-                        elseif ($user_role === 'buyer'): ?>
-                            <!-- Dashboard: Buyer's order history and account info -->
-                            <a href="buyer-dashboard.php">Dashboard</a>
-                            <!-- Cart: View and manage shopping cart -->
-                            <a href="cart.php">My Cart</a>
-                            
-                        <?php 
-                        // ===================================================================
-                        // ADMIN NAVIGATION: Links for system administration
-                        // ===================================================================
-                        elseif ($user_role === 'admin'): ?>
-                            <!-- Dashboard: Admin's system overview and statistics -->
-                            <a href="admin-dashboard.php">Dashboard</a>
-                            <!-- Manage Products: Admin product oversight tools -->
-                            <a href="manage-products.php">Manage Products</a>
+<body class="st-page">
+    <a class="st-skip" href="#results">Skip to results</a>
+    <?php include 'includes/navbar.php'; ?>
+
+    <main class="st-main">
+        <div class="st-container">
+            <?php store_flash(); ?>
+
+            <?php if ($is_shopper): ?>
+                <nav aria-label="Breadcrumb">
+                    <ol class="st-crumbs">
+                        <li><a href="index.php">Home</a></li>
+                        <li><a href="product-list.php">Shop</a></li>
+                        <?php if ($category_name !== '' || $store_name !== ''): ?>
+                            <li aria-current="page"><?php echo store_e($heading); ?></li>
                         <?php endif; ?>
-                        
-                        <!-- ===================================================================
-                             USER GREETING: Display current user information
-                             ===================================================================
-                             Shows username and role for user awareness and context -->
-                        <span>
-                            Welcome, 
-                            <!-- htmlspecialchars() prevents XSS attacks by escaping HTML -->
-                            <?php echo htmlspecialchars($_SESSION['username']); ?> 
-                            <!-- ucfirst() capitalizes first letter of role for proper display -->
-                            (<?php echo ucfirst($user_role); ?>)
-                        </span>
-                        
-                        <!-- LOGOUT LINK: Session termination -->
-                        <a href="logout.php">Logout</a>
-                    <?php else: ?>
-                        <!-- GUEST NAVIGATION: Login/Register options -->
-                        <a href="login.php">Login</a>
-                        <a href="register.php">Register</a>
-                    <?php endif; ?>
+                    </ol>
                 </nav>
-            </div>
-        </header>
-
-        <main>
-            <!-- ===================================================================
-                 PAGE HEADER: Title and action buttons
-                 ===================================================================
-                 Displays role-specific page title and relevant action buttons -->
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2rem;">
-                <!-- DYNAMIC PAGE TITLE: Changes based on user role -->
-                <h2 style="color: var(--gray-900); font-family: 'Poppins', sans-serif;">
-                    <?php 
-                    // ===================================================================
-                    // ROLE-BASED TITLE: Personalized page heading
-                    // ===================================================================
-                    // Different titles help users understand their context
-                    if ($user_role === 'supplier') {
-                        // Suppliers see "My Products" - emphasizes ownership
-                        echo '🏪 My Products';
-                    } elseif ($user_role === 'buyer' || $user_role === 'guest') {
-                        // Buyers and guests see "Browse Products" - emphasizes shopping
-                        echo '🛍️ Browse Products';
-                    } else {
-                        // Admins see "All Products" - emphasizes oversight
-                        echo '📦 All Products';
-                    }
-                    ?>
-                </h2>
-                
-                <?php 
-                // ===================================================================
-                // SUPPLIER ACTION BUTTON: Quick access to add product
-                // ===================================================================
-                // Only suppliers can add products, so button only shows for them
-                if ($user_role === 'supplier'): ?>
-                    <div style="display: flex; gap: 0.5rem;">
-                        <a href="supplier-export-products-csv.php" class="btn" style="background: linear-gradient(135deg, #059669 0%, #047857 100%) !important;">
-                            <i class="fas fa-file-csv"></i> Export CSV
-                        </a>
-                        <a href="supplier-export-products-pdf.php" target="_blank" class="btn" style="background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%) !important;">
-                            <i class="fas fa-file-pdf"></i> Export PDF
-                        </a>
-                        <a href="add-product.php" class="btn btn-success">➕ Add New Product</a>
-                    </div>
-                <?php endif; ?>
-            </div>
-
-            <?php 
-            // ===================================================================
-            // SUCCESS MESSAGE DISPLAY: Show operation confirmation
-            // ===================================================================
-            // Display success message if passed via URL parameter
-            // Common after operations like: add, edit, delete product
-            if (isset($_GET['success'])): ?>
-                <div class="alert alert-success">
-                    <!-- htmlspecialchars() prevents XSS attacks on message display -->
-                    <?php echo htmlspecialchars($_GET['success']); ?>
-                </div>
             <?php endif; ?>
 
-            <?php 
-            // ===================================================================
-            // EMPTY STATE HANDLING: Display when no products exist
-            // ===================================================================
-            // Check if products array is empty and show appropriate message
-            if (empty($products)): ?>
-                <!-- EMPTY STATE: Friendly message when no products are available -->
-                <div class="welcome">
-                    <!-- DYNAMIC HEADING: Different message based on user role -->
-                    <h3>
-                        <?php 
-                        // Suppliers: Encouraging message to add first product
-                        // Others: Informative message about no products available
-                        echo $user_role === 'supplier' ? '🚀 Start Your Product Journey' : '🔍 No Products Available'; 
-                        ?>
-                    </h3>
-                    
-                    <!-- DYNAMIC DESCRIPTION: Role-specific guidance -->
-                    <p>
-                        <?php 
-                        // Suppliers: Call to action to add products
-                        // Others: Polite message to check back later
-                        echo $user_role === 'supplier' ? 'Add your first product to start selling!' : 'Check back later for new products.'; 
-                        ?>
-                    </p>
-                    
-                    <?php 
-                    // ===================================================================
-                    // SUPPLIER CALL-TO-ACTION: Button to add first product
-                    // ===================================================================
-                    // Only show for suppliers to encourage product creation
-                    if ($user_role === 'supplier'): ?>
-                        <div style="margin-top: 2rem;">
-                            <a href="add-product.php" class="btn btn-success">Add Your First Product</a>
+            <div class="st-toolbar">
+                <div>
+                    <h1><?php echo store_e($heading); ?></h1>
+                    <p><?php echo store_e($summary); ?></p>
+                </div>
+                <div class="st-toolbar-right">
+                    <button type="button" class="st-btn st-btn-outline st-filter-toggle" data-filter-toggle aria-controls="shopFilters" aria-expanded="false">
+                        <i class="fas fa-sliders"></i> Filters<?php echo $has_filters ? ' (' . count($chips) . ')' : ''; ?>
+                    </button>
+                    <form method="GET" action="product-list.php" class="st-sort" data-clean>
+                        <?php foreach (['search', 'supplier', 'category', 'min_price', 'max_price', 'stock'] as $k): ?>
+                            <?php if (shop_param($k) !== ''): ?>
+                                <input type="hidden" name="<?php echo $k; ?>" value="<?php echo store_e(shop_param($k)); ?>">
+                            <?php endif; ?>
+                        <?php endforeach; ?>
+                        <label for="sortSelect">Sort</label>
+                        <select id="sortSelect" name="sort" class="st-select" data-autosubmit>
+                            <?php foreach ($sort_options as $key => $opt): ?>
+                                <option value="<?php echo $key; ?>" <?php echo $sort === $key ? 'selected' : ''; ?>><?php echo $opt[0]; ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                        <noscript><button type="submit" class="st-btn st-btn-sm st-btn-outline">Go</button></noscript>
+                    </form>
+                    <?php if ($role === 'supplier'): ?>
+                        <div class="st-owner-bar">
+                            <a href="supplier-export-products-csv.php" class="st-btn st-btn-outline"><i class="fas fa-file-csv"></i> CSV</a>
+                            <a href="supplier-export-products-pdf.php" target="_blank" rel="noopener" class="st-btn st-btn-outline"><i class="fas fa-file-pdf"></i> PDF</a>
+                            <a href="add-product.php" class="st-btn st-btn-success"><i class="fas fa-plus"></i> Add product</a>
+                        </div>
+                    <?php elseif ($role === 'admin'): ?>
+                        <div class="st-owner-bar">
+                            <a href="manage-products.php" class="st-btn st-btn-outline"><i class="fas fa-sliders"></i> Product manager</a>
+                            <a href="add-product.php" class="st-btn st-btn-success"><i class="fas fa-plus"></i> Add product</a>
                         </div>
                     <?php endif; ?>
                 </div>
-            <?php else: ?>
-                <!-- ===================================================================
-                     PRODUCT GRID: Display all products in card layout
-                     ===================================================================
-                     This section shows products when they exist in the database -->
-                <div class="product-grid">
-                    <?php 
-                    // ===================================================================
-                    // PRODUCT LOOP: Iterate through all products and display cards
-                    // ===================================================================
-                    // foreach loop processes each product from database query
-                    foreach ($products as $product): ?>
-                        <!-- PRODUCT CARD: Individual product display container -->
-                        <div class="product-card">
-                            
-                            <!-- ===================================================================
-                                 PRODUCT IMAGE SECTION: Display product photo or placeholder
-                                 ===================================================================
-                                 Handles three scenarios: valid image, broken image, no image -->
-                            <div class="product-image-container">
-                                <?php 
-                                // ===================================================================
-                                // IMAGE VALIDATION: Check if image exists in database and filesystem
-                                // ===================================================================
-                                // Two-part check ensures image is both:
-                                // 1. Stored in database ($product['image'] is not empty)
-                                // 2. Actually exists on server (file_exists() returns true)
-                                if ($product['image'] && file_exists($product['image'])): ?>
-                                    
-                                    <!-- VALID IMAGE: Display actual product photo -->
-                                    <img src="<?php echo htmlspecialchars($product['image']); ?>" 
-                                         alt="<?php echo htmlspecialchars($product['name']); ?>"
-                                         class="product-image">
-                                    
-                                <?php else: ?>
-                                    <!-- NO IMAGE: Display placeholder when no image exists -->
-                                    <div class="image-placeholder">
-                                        <i class="fas fa-box"></i>
-                                        <span>No Image</span>
-                                    </div>
-                                <?php endif; ?>
-                            </div>
-                            
-                            <!-- ===================================================================
-                                 PRODUCT INFORMATION: Display product details
-                                 ===================================================================
-                                 Shows name, description, price, and stock information -->
-                            
-                            <!-- PRODUCT NAME: Main product title -->
-                            <!-- htmlspecialchars() prevents XSS attacks on product name -->
-                            <h3><?php echo htmlspecialchars($product['name']); ?></h3>
-                            
-                            <!-- PRODUCT DESCRIPTION: Truncated description with ellipsis -->
-                            <p>
-                                <?php 
-                                // substr() extracts first 100 characters of description
-                                // strlen() checks if description is longer than 100 characters
-                                // Adds '...' if description was truncated for visual indication
-                                echo htmlspecialchars(substr($product['description'], 0, 100)) . 
-                                     (strlen($product['description']) > 100 ? '...' : ''); 
-                                ?>
-                            </p>
-                            
-                            <!-- PRODUCT PRICE: Formatted currency display -->
-                            <div class="price">
-                                ₹<?php 
-                                // number_format() adds thousands separator and 2 decimal places
-                                // Example: 1234.5 becomes ₹1,234.50
-                                echo number_format($product['price'], 2); 
-                                ?>
-                            </div>
-                            
-                            <!-- STOCK QUANTITY: Available inventory count -->
-                            <p><strong>Stock:</strong> <?php echo $product['stock_quantity']; ?></p>
-                            
-                            <?php 
-                            // ===================================================================
-                            // SUPPLIER INFORMATION: Show supplier name for buyers/admins
-                            // ===================================================================
-                            // Suppliers don't need to see their own name on their products
-                            // Buyers and admins see who is selling each product
-                            if ($user_role !== 'supplier'): ?>
-                                <p class="supplier-info">
-                                    <strong>Supplier:</strong> 
-                                    <span class="supplier-name">
-                                        <?php 
-                                        // Null coalescing operator (??) provides fallback value
-                                        // Shows 'Unknown' if supplier_name is null (deleted supplier)
-                                        echo htmlspecialchars($product['supplier_name'] ?? 'Unknown'); 
-                                        ?>
-                                    </span>
-                                </p>
-                            <?php endif; ?>
+            </div>
 
-                            <!-- ===================================================================
-                                 ACTION BUTTONS: Role-specific product interactions
-                                 ===================================================================
-                                 Different buttons appear based on user role and product availability -->
-                            <div style="margin-top: 1rem;">
-                                <?php 
-                                // ===================================================================
-                                // SUPPLIER ACTIONS: Edit and Delete buttons
-                                // ===================================================================
-                                // Suppliers can manage their own products
-                                if ($user_role === 'supplier'): ?>
-                                    <div style="display: flex; gap: 0.5rem; margin-top: 1rem;">
-                        </div>
-                                        <!-- EDIT BUTTON: Navigate to product update page -->
-                                        <a href="update-product.php?id=<?php echo $product['id']; ?>" 
-                                           class="btn" 
-                                           style="padding: 0.5rem 1rem; font-size: 0.875rem;">
-                                            ✏️ Edit
-                                        </a>
-                                        
-                                        <!-- DELETE BUTTON: Remove product with confirmation -->
-                                        <a href="delete-product.php?id=<?php echo $product['id']; ?>" 
-                                           class="btn btn-danger" 
-                                           style="padding: 0.5rem 1rem; font-size: 0.875rem;" 
-                                           onclick="return confirm('Are you sure you want to delete this product?')">
-                                            🗑️ Delete
-                                        </a>
-                                        <!-- onclick: JavaScript confirmation prevents accidental deletions -->
-                                        <!-- return false cancels navigation if user clicks "Cancel" -->
-                                    </div>
-                                    
-                                <?php 
-                                // ===================================================================
-                                // BUYER/GUEST ACTIONS: Add to Cart or Login Prompt
-                                // ===================================================================
-                                // Buyers can add products to cart if stock is available
-                                // Guests are prompted to login first
-                                elseif (($user_role === 'buyer' || $user_role === 'guest') && $product['stock_quantity'] > 0): ?>
-                                    
-                                    <?php if ($user_role === 'buyer'): ?>
-                                        <!-- ADD TO CART FORM: Submit product and quantity to cart -->
-                                        <form action="add-to-cart.php" 
-                                              method="POST" 
-                                              style="display: flex; gap: 0.5rem; align-items: center; margin-top: 1rem;">
-                                            
-                                            <!-- HIDDEN INPUT: Product ID for cart processing -->
-                                            <!-- Hidden fields pass data without displaying to user -->
-                                            <input type="hidden" 
-                                                   name="product_id" 
-                                                   value="<?php echo $product['id']; ?>">
-                                            
-                                            <!-- QUANTITY INPUT: Number selector for order quantity -->
-                                            <input type="number" 
-                                                   name="quantity" 
-                                                   value="1"                                    
-                                                   min="1"                                      
-                                                   max="<?php echo $product['stock_quantity']; ?>"
-                                                   style="width: 80px;">
-                                            <!-- min/max attributes prevent ordering more than available stock -->
-                                            
-                                            <!-- SUBMIT BUTTON: Add product to shopping cart -->
-                                            <button type="submit" 
-                                                    class="btn btn-success" 
-                                                    style="padding: 0.5rem 1rem; font-size: 0.875rem;">
-                                                🛒 Add to Cart
-                                            </button>
-                                        </form>
-                                    <?php else: ?>
-                                        <!-- GUEST LOGIN PROMPT: Redirect to login to purchase -->
-                                        <div style="margin-top: 1rem;">
-                                            <a href="login.php?redirect=product-list.php" 
-                                               class="btn btn-success" 
-                                               style="padding: 0.5rem 1rem; font-size: 0.875rem; width: 100%; text-align: center;">
-                                                🔐 Login to Purchase
-                                            </a>
-                                        </div>
-                                    <?php endif; ?>
-                                    
-                                <?php 
-                                // ===================================================================
-                                // OUT OF STOCK MESSAGE: Display when product unavailable
-                                // ===================================================================
-                                // Show buyers/guests when product cannot be purchased
-                                elseif ($user_role === 'buyer' || $user_role === 'guest'): ?>
-                                    <div class="out-of-stock">
-                                        <i class="fas fa-times-circle"></i> Out of Stock
-                                    </div>
-                                <?php endif; ?>
-                            </div>
-                        </div>
+            <?php if ($has_filters): ?>
+                <div class="st-chips" aria-label="Active filters">
+                    <?php foreach ($chips as $chip): ?>
+                        <a class="st-chip" href="<?php echo store_e($chip[1]); ?>" aria-label="Remove filter <?php echo store_e($chip[0]); ?>">
+                            <?php echo store_e($chip[0]); ?> <i class="fas fa-xmark"></i>
+                        </a>
                     <?php endforeach; ?>
-                    <!-- End of product loop -->
+                    <a class="st-chip" href="product-list.php<?php echo $sort !== 'newest' ? '?sort=' . $sort : ''; ?>">Clear all</a>
                 </div>
             <?php endif; ?>
-            <!-- End  of products
- display -->
-        </main>
-    </div>
-    <script src="js/image-lightbox.js"></script>
+
+            <div class="st-shop">
+                <?php /* On phones and tablets js/store.js turns this panel into a drawer that slides in from the left */ ?>
+                <form method="GET" action="product-list.php" class="st-filters" id="shopFilters" aria-label="Filter products" data-clean>
+                    <h2 class="st-filters-title">Filters
+                        <span class="st-filters-title-end">
+                            <?php if ($has_filters): ?><a href="product-list.php">Clear</a><?php endif; ?>
+                            <button type="button" class="st-filters-close" data-filter-close aria-label="Close filters"><i class="fas fa-xmark" aria-hidden="true"></i></button>
+                        </span>
+                    </h2>
+                    <input type="hidden" name="sort" value="<?php echo store_e($sort); ?>">
+
+                    <div class="st-filter-group">
+                        <h3><label for="filterSearch">Search</label></h3>
+                        <input type="search" id="filterSearch" name="search" class="st-input" value="<?php echo store_e($search); ?>"
+                               placeholder="Product, category or store" maxlength="100">
+                    </div>
+
+                    <fieldset class="st-filter-group">
+                        <legend>Category</legend>
+                        <ul class="st-filter-list">
+                            <li><label><input type="radio" name="category" value="" data-autosubmit-radio <?php echo $category_filter === 0 ? 'checked' : ''; ?>> All categories</label></li>
+                            <?php foreach ($categories as $c):
+                                $n = $category_counts[(int) $c['id']] ?? 0;
+                                if ($n === 0 && (int) $c['id'] !== $category_filter) {
+                                    continue;
+                                } ?>
+                                <li><label>
+                                    <input type="radio" name="category" value="<?php echo (int) $c['id']; ?>" data-autosubmit-radio <?php echo $category_filter === (int) $c['id'] ? 'checked' : ''; ?>>
+                                    <?php echo store_e($c['name']); ?> <span class="count"><?php echo $n; ?></span>
+                                </label></li>
+                            <?php endforeach; ?>
+                        </ul>
+                    </fieldset>
+
+                    <?php if ($role !== 'supplier' && count($stores) > 1): ?>
+                        <fieldset class="st-filter-group">
+                            <legend>Store</legend>
+                            <ul class="st-filter-list">
+                                <li><label><input type="radio" name="supplier" value="" data-autosubmit-radio <?php echo $supplier_filter === 0 ? 'checked' : ''; ?>> All stores</label></li>
+                                <?php foreach ($stores as $s): ?>
+                                    <li><label>
+                                        <input type="radio" name="supplier" value="<?php echo (int) $s['id']; ?>" data-autosubmit-radio <?php echo $supplier_filter === (int) $s['id'] ? 'checked' : ''; ?>>
+                                        <?php echo store_e($s['store_name']); ?> <span class="count"><?php echo (int) $s['cnt']; ?></span>
+                                    </label></li>
+                                <?php endforeach; ?>
+                            </ul>
+                        </fieldset>
+                    <?php endif; ?>
+
+                    <fieldset class="st-filter-group">
+                        <legend>Price (₹)</legend>
+                        <div class="st-price-row">
+                            <input type="number" name="min_price" class="st-input" min="0" step="1" inputmode="numeric" placeholder="Min" aria-label="Minimum price"
+                                   value="<?php echo $min_price !== null ? store_e($min_price + 0) : ''; ?>">
+                            <span aria-hidden="true">–</span>
+                            <input type="number" name="max_price" class="st-input" min="0" step="1" inputmode="numeric" placeholder="Max" aria-label="Maximum price"
+                                   value="<?php echo $max_price !== null ? store_e($max_price + 0) : ''; ?>">
+                        </div>
+                    </fieldset>
+
+                    <fieldset class="st-filter-group">
+                        <legend>Availability</legend>
+                        <?php if ($is_shopper): ?>
+                            <label class="st-check"><input type="checkbox" name="stock" value="in_stock" data-autosubmit-radio <?php echo $stock_filter === 'in_stock' ? 'checked' : ''; ?>> Hide sold-out items</label>
+                        <?php else: ?>
+                            <ul class="st-filter-list">
+                                <?php foreach (['all' => 'Everything', 'in_stock' => 'In stock', 'low_stock' => 'Low stock (under 10)', 'out_of_stock' => 'Out of stock'] as $k => $lbl): ?>
+                                    <li><label><input type="radio" name="stock" value="<?php echo $k; ?>" data-autosubmit-radio <?php echo $stock_filter === $k ? 'checked' : ''; ?>> <?php echo $lbl; ?></label></li>
+                                <?php endforeach; ?>
+                            </ul>
+                        <?php endif; ?>
+                    </fieldset>
+
+                    <div class="st-filter-actions">
+                        <button type="submit" class="st-btn st-btn-primary"><i class="fas fa-check"></i> Apply</button>
+                        <?php if ($has_filters): ?>
+                            <a href="product-list.php" class="st-btn st-btn-outline">Reset</a>
+                        <?php endif; ?>
+                    </div>
+                </form>
+                <div class="st-drawer-backdrop" data-filter-backdrop hidden></div>
+
+                <section id="results" aria-label="Products">
+                    <?php if (!$products): ?>
+                        <div class="st-empty">
+                            <i class="fas <?php echo $has_filters ? 'fa-magnifying-glass' : 'fa-box-open'; ?>"></i>
+                            <?php if ($role === 'supplier' && !$has_filters): ?>
+                                <h2>You haven't added any products yet</h2>
+                                <p>Add your first product and it will appear in the shop straight away.</p>
+                                <div class="st-empty-actions">
+                                    <a href="add-product.php" class="st-btn st-btn-success"><i class="fas fa-plus"></i> Add your first product</a>
+                                </div>
+                            <?php elseif ($has_filters): ?>
+                                <h2>Nothing matches these filters</h2>
+                                <p>Try a shorter search, another category, or a wider price range.</p>
+                                <div class="st-empty-actions">
+                                    <a href="product-list.php" class="st-btn st-btn-primary">Clear all filters</a>
+                                </div>
+                            <?php else: ?>
+                                <h2>No products yet</h2>
+                                <p>Sellers haven't listed anything yet. Please check back soon.</p>
+                            <?php endif; ?>
+                        </div>
+                    <?php else: ?>
+                        <div class="st-grid">
+                            <?php foreach ($products as $p) {
+                                store_product_card($p, $card_role, $viewer_id, $current);
+                            } ?>
+                        </div>
+
+                        <?php if ($pages > 1): ?>
+                            <nav class="st-pager" aria-label="Pages">
+                                <?php if ($page > 1): ?>
+                                    <a href="<?php echo store_e(store_url_with($current, 'page', $page - 1)); ?>" rel="prev"><i class="fas fa-chevron-left"></i><span class="st-sr">&nbsp;Previous</span></a>
+                                <?php else: ?>
+                                    <span class="disabled" aria-hidden="true"><i class="fas fa-chevron-left"></i></span>
+                                <?php endif; ?>
+
+                                <?php
+                                $shown = [];
+                                for ($i = 1; $i <= $pages; $i++) {
+                                    if ($i === 1 || $i === $pages || abs($i - $page) <= 1) {
+                                        $shown[] = $i;
+                                    }
+                                }
+                                $prev = 0;
+                                foreach ($shown as $i):
+                                    if ($i - $prev > 1): ?>
+                                        <span class="disabled" aria-hidden="true">…</span>
+                                    <?php endif;
+                                    $prev = $i;
+                                    if ($i === $page): ?>
+                                        <span class="current" aria-current="page"><?php echo $i; ?></span>
+                                    <?php else: ?>
+                                        <a href="<?php echo store_e(store_url_with($current, 'page', $i)); ?>" aria-label="Page <?php echo $i; ?>"><?php echo $i; ?></a>
+                                    <?php endif;
+                                endforeach; ?>
+
+                                <?php if ($page < $pages): ?>
+                                    <a href="<?php echo store_e(store_url_with($current, 'page', $page + 1)); ?>" rel="next"><span class="st-sr">Next&nbsp;</span><i class="fas fa-chevron-right"></i></a>
+                                <?php else: ?>
+                                    <span class="disabled" aria-hidden="true"><i class="fas fa-chevron-right"></i></span>
+                                <?php endif; ?>
+                            </nav>
+                        <?php endif; ?>
+                    <?php endif; ?>
+                </section>
+            </div>
+        </div>
+    </main>
+
+    <?php include 'includes/footer.php'; ?>
 </body>
 </html>

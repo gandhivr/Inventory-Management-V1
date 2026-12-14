@@ -1,0 +1,747 @@
+/* ==========================================================================
+   ProStock E-Commerce Design System
+   Clean, Bright, Trustworthy Marketplace Theme for Buyer / Supplier / Admin
+   ========================================================================== */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap');
+
+:root {
+    --ec-bg: #f8fafc;
+    --ec-surface: #ffffff;
+    --ec-surface-subtle: #f1f5f9;
+    --ec-border: #e2e8f0;
+    --ec-border-strong: #cbd5e1;
+
+    --ec-text: #0f172a;
+    --ec-text-secondary: #334155;
+    --ec-text-muted: #64748b;
+
+    --ec-primary: #2563eb;
+    --ec-primary-hover: #1d4ed8;
+    --ec-primary-soft: #eff6ff;
+
+    --ec-emerald: #059669;
+    --ec-emerald-hover: #047857;
+    --ec-emerald-soft: #ecfdf5;
+
+    --ec-indigo: #4f46e5;
+    --ec-indigo-soft: #eef2ff;
+
+    --ec-amber: #d97706;
+    --ec-amber-soft: #fffbeb;
+
+    --ec-danger: #dc2626;
+    --ec-danger-hover: #b91c1c;
+    --ec-danger-soft: #fef2f2;
+
+    --ec-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+    --ec-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --ec-shadow-md: 0 4px 12px rgba(15, 23, 42, 0.07), 0 2px 4px rgba(15, 23, 42, 0.04);
+    --ec-shadow-lg: 0 12px 28px rgba(15, 23, 42, 0.09);
+
+    --ec-radius: 12px;
+    --ec-radius-sm: 8px;
+    --ec-radius-lg: 16px;
+}
+
+/* Shared E-Commerce Navbar (.ec-header) - Immune to Bootstrap/Legacy Overrides */
+.ec-header {
+    background: #ffffff !important;
+    border-bottom: 1px solid var(--ec-border) !important;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05) !important;
+    position: sticky !important;
+    top: 0 !important;
+    z-index: 1030 !important;
+    padding: 0 !important;
+    margin: 0 0 1.5rem 0 !important;
+    width: 100% !important;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
+}
+
+.ec-header-inner {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 0.75rem 1.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+}
+
+.ec-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.65rem;
+    text-decoration: none !important;
+    color: var(--ec-text) !important;
+    font-family: 'Plus Jakarta Sans', 'Inter', sans-serif !important;
+    font-weight: 800;
+    font-size: 1.2rem;
+    letter-spacing: -0.02em;
+    flex-shrink: 0;
+}
+
+.ec-brand-mark {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+    color: #ffffff !important;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.05rem;
+    box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
+}
+
+.ec-brand-text {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.1;
+}
+
+.ec-brand-name {
+    color: #0f172a !important;
+    font-size: 1.1rem;
+    font-weight: 800;
+}
+
+.ec-brand-sub {
+    color: #64748b !important;
+    font-size: 0.7rem;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+}
+
+.ec-nav-toggle {
+    display: none;
+    background: #f8fafc;
+    border: 1px solid var(--ec-border);
+    color: var(--ec-text);
+    border-radius: 8px;
+    padding: 0.45rem 0.75rem;
+    font-size: 0.9rem;
+    font-weight: 600;
+    cursor: pointer;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+.ec-nav-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex: 1;
+    min-width: 0;
+}
+
+.ec-nav-links {
+    display: flex !important;
+    align-items: center !important;
+    gap: 0.35rem !important;
+    flex-wrap: wrap !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    list-style: none !important;
+}
+
+.ec-nav-link {
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 0.4rem !important;
+    padding: 0.5rem 0.85rem !important;
+    border-radius: 8px !important;
+    font-size: 0.875rem !important;
+    font-weight: 600 !important;
+    font-family: 'Inter', sans-serif !important;
+    color: #475569 !important;
+    background: transparent !important;
+    border: 1px solid transparent !important;
+    text-decoration: none !important;
+    text-transform: none !important;
+    letter-spacing: 0 !important;
+    box-shadow: none !important;
+    transition: background-color 0.15s ease, color 0.15s ease !important;
+    white-space: nowrap;
+}
+
+.ec-nav-link::before {
+    display: none !important;
+}
+
+.ec-nav-link:hover {
+    background: #f1f5f9 !important;
+    color: #0f172a !important;
+    transform: none !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+    border-color: transparent !important;
+}
+
+.ec-nav-link.active {
+    background: #eff6ff !important;
+    color: #1d4ed8 !important;
+    border-color: #bfdbfe !important;
+}
+
+.ec-cart-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: #059669;
+    color: #ffffff !important;
+    font-size: 0.72rem;
+    font-weight: 700;
+    line-height: 1;
+}
+
+.ec-user-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-shrink: 0;
+}
+
+.ec-role-pill {
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 0.45rem !important;
+    padding: 0.4rem 0.8rem !important;
+    border-radius: 999px !important;
+    font-size: 0.8rem !important;
+    font-weight: 600 !important;
+    font-family: 'Inter', sans-serif !important;
+    text-transform: none !important;
+    letter-spacing: 0 !important;
+    animation: none !important;
+    box-shadow: none !important;
+    margin-left: 0 !important;
+    white-space: nowrap;
+}
+
+.ec-role-pill.role-buyer {
+    background: #ecfdf5 !important;
+    color: #047857 !important;
+    border: 1px solid #a7f3d0 !important;
+}
+
+.ec-role-pill.role-supplier {
+    background: #eef2ff !important;
+    color: #4338ca !important;
+    border: 1px solid #c7d2fe !important;
+}
+
+.ec-role-pill.role-admin {
+    background: #fffbeb !important;
+    color: #b45309 !important;
+    border: 1px solid #fde68a !important;
+}
+
+.ec-role-pill.role-guest {
+    background: #f1f5f9 !important;
+    color: #475569 !important;
+    border: 1px solid #e2e8f0 !important;
+}
+
+.ec-role-tag {
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    opacity: 0.85;
+}
+
+.ec-btn-auth {
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 0.4rem !important;
+    padding: 0.5rem 0.95rem !important;
+    border-radius: 8px !important;
+    font-size: 0.85rem !important;
+    font-weight: 600 !important;
+    text-decoration: none !important;
+    transition: all 0.15s ease !important;
+    white-space: nowrap;
+}
+
+.ec-btn-ghost {
+    background: #ffffff !important;
+    color: #334155 !important;
+    border: 1px solid #cbd5e1 !important;
+}
+
+.ec-btn-ghost:hover {
+    background: #f8fafc !important;
+    color: #0f172a !important;
+    border-color: #94a3b8 !important;
+}
+
+.ec-btn-primary {
+    background: #2563eb !important;
+    color: #ffffff !important;
+    border: 1px solid #2563eb !important;
+}
+
+.ec-btn-primary:hover {
+    background: #1d4ed8 !important;
+    color: #ffffff !important;
+}
+
+.ec-btn-logout {
+    background: #fef2f2 !important;
+    color: #dc2626 !important;
+    border: 1px solid #fecaca !important;
+}
+
+.ec-btn-logout:hover {
+    background: #fee2e2 !important;
+    color: #b91c1c !important;
+}
+
+/* Shopper sub-bar: search box + category links (guests and buyers only) */
+.ec-subbar {
+    border-top: 1px solid #eef2f7;
+    background: #ffffff;
+}
+
+.ec-subbar-inner {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 0.55rem 1.5rem;
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+}
+
+.ec-search {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 0 1 460px;
+    min-width: 0;
+    margin: 0;
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+.ec-search:focus-within {
+    background: #ffffff;
+    border-color: #2563eb;
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+}
+
+.ec-search > i {
+    position: absolute;
+    left: 0.8rem;
+    color: #64748b;
+    font-size: 0.85rem;
+    pointer-events: none;
+}
+
+.ec-search input {
+    flex: 1;
+    min-width: 0;
+    border: 0 !important;
+    outline: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    padding: 0.55rem 0.6rem 0.55rem 2.2rem !important;
+    font-family: 'Inter', sans-serif;
+    font-size: 0.88rem;
+    color: #0f172a;
+}
+
+.ec-search button {
+    border: 0;
+    margin: 0.2rem;
+    padding: 0.4rem 0.85rem;
+    border-radius: 8px;
+    background: #2563eb;
+    color: #ffffff;
+    font-family: 'Inter', sans-serif;
+    font-size: 0.82rem;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.ec-search button:hover {
+    background: #1d4ed8;
+}
+
+.ec-cats {
+    display: flex;
+    align-items: center;
+    gap: 0.2rem;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+
+.ec-cats::-webkit-scrollbar {
+    display: none;
+}
+
+.ec-cats a {
+    flex-shrink: 0;
+    padding: 0.4rem 0.7rem;
+    border-radius: 8px;
+    color: #475569 !important;
+    font-family: 'Inter', sans-serif;
+    font-size: 0.84rem;
+    font-weight: 600;
+    text-decoration: none !important;
+    white-space: nowrap;
+}
+
+.ec-cats a:hover {
+    background: #f1f5f9;
+    color: #0f172a !important;
+}
+
+.ec-cats a.active {
+    background: #eff6ff;
+    color: #1d4ed8 !important;
+}
+
+@media (max-width: 760px) {
+    .ec-subbar-inner {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 0.4rem;
+        padding: 0.5rem 0.8rem;
+    }
+
+    .ec-search {
+        flex-basis: auto;
+    }
+
+    .ec-search input {
+        font-size: 16px; /* stops iPhones zooming into the box */
+    }
+
+    .ec-header.has-subbar {
+        position: relative !important; /* a two-row sticky header would cover too much of a phone screen */
+    }
+}
+
+@media (max-width: 1024px) {
+    .ec-nav-toggle {
+        display: inline-flex;
+    }
+
+    .ec-nav-wrap {
+        display: none;
+        width: 100%;
+        flex-direction: column;
+        align-items: stretch;
+        padding-top: 0.75rem;
+        border-top: 1px solid var(--ec-border);
+    }
+
+    .ec-nav-wrap.open {
+        display: flex;
+    }
+
+    .ec-nav-links {
+        flex-direction: column !important;
+        align-items: stretch !important;
+    }
+
+    .ec-user-actions {
+        justify-content: space-between;
+        flex-wrap: wrap;
+        padding-top: 0.5rem;
+        border-top: 1px solid #f1f5f9;
+    }
+}
+
+/* Laptop widths: buyers have seven links (with Wishlist), which wrapped onto a second line
+   at 1366px. Slightly tighter links keep the menu on one line. */
+@media (min-width: 1025px) and (max-width: 1500px) {
+    .ec-header-inner {
+        padding-left: 1rem;
+        padding-right: 1rem;
+    }
+
+    .ec-brand-sub {
+        display: none;
+    }
+
+    .ec-nav-links {
+        gap: 0.1rem !important;
+    }
+
+    .ec-nav-link {
+        padding: 0.45rem 0.55rem !important;
+        font-size: 0.84rem !important;
+        gap: 0.35rem !important;
+    }
+
+    .ec-user-actions {
+        gap: 0.45rem;
+    }
+}
+
+/* ---------- Buyer / Supplier / Storefront motion (not admin) ----------
+   Calm, functional motion: only transform and opacity are animated. No 3D tilts, no floating
+   or bobbing, no glowing pulses and no shadows that grow on hover (shadows stay static).
+   js/site-animations.js adds the html classes used here; everything stops for reduced motion. */
+
+/* Header: sticky, slides away while scrolling down, slides back when scrolling up (html.ec-hdr-auto) */
+.ec-hdr-auto .ec-header {
+    transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+.ec-hdr-auto .ec-header.ec-header--hidden {
+    transform: translateY(calc(-100% - 4px));
+}
+@media (max-width: 760px) {
+    /* phones: the two-row header can stay sticky now, because it moves out of the way while reading */
+    .ec-hdr-auto .ec-header.has-subbar {
+        position: sticky !important;
+    }
+}
+
+/* Cart icon for phones / tablets (the menu with "My Cart" is folded away there) */
+.ec-cart-quick {
+    display: none;
+    position: relative;
+    margin-left: auto;
+    width: 42px;
+    height: 40px;
+    border-radius: 10px;
+    border: 1px solid var(--ec-border);
+    background: #f8fafc;
+    color: var(--ec-text) !important;
+    align-items: center;
+    justify-content: center;
+    font-size: 1rem;
+    text-decoration: none !important;
+}
+.ec-cart-quick:hover {
+    background: #eff6ff;
+    color: #1d4ed8 !important;
+}
+.ec-cart-quick .ec-cart-badge {
+    position: absolute;
+    top: -7px;
+    right: -7px;
+    min-width: 19px;
+    height: 19px;
+    font-size: 0.68rem;
+    border: 2px solid #ffffff;
+}
+@media (max-width: 1024px) {
+    .ec-cart-quick {
+        display: inline-flex;
+    }
+}
+
+/* Cart badge: a short bump when "Add to cart" changes the number */
+.ec-cart-badge.is-bump {
+    animation: ecBadgeBump 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+[data-cart-target].is-bump > i {
+    animation: ecCartNudge 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Announcement strip under the header (true facts only, see includes/navbar.php) */
+.ec-ticker {
+    position: relative;
+    overflow: hidden;
+    background: #0f172a;
+    color: #e2e8f0;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-size: 0.78rem;
+    font-weight: 500;
+    line-height: 1.2;
+}
+.ec-ticker-move {
+    display: flex;
+    width: max-content;
+    animation: ecTicker 48s linear infinite;
+}
+.ec-ticker:hover .ec-ticker-move,
+.ec-ticker:focus-within .ec-ticker-move,
+.ec-ticker.is-paused .ec-ticker-move {
+    animation-play-state: paused;
+}
+.ec-ticker-list {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: space-around;
+    gap: 2.75rem;
+    min-width: 100vw;
+    margin: 0;
+    padding: 0.5rem 1.375rem;
+    list-style: none;
+}
+.ec-ticker-list li {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    white-space: nowrap;
+}
+.ec-ticker-list li i {
+    color: #60a5fa;
+    font-size: 0.8rem;
+}
+.ec-ticker-toggle {
+    position: absolute;
+    top: 50%;
+    right: 0.5rem;
+    width: 24px;
+    height: 24px;
+    margin-top: -12px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: #0f172a;
+    color: #94a3b8;
+    font-size: 0.65rem;
+    cursor: pointer;
+    box-shadow: -14px 0 12px #0f172a;
+}
+.ec-ticker-toggle:hover,
+.ec-ticker-toggle:focus-visible {
+    color: #ffffff;
+    background: #1e293b;
+}
+
+/* Scroll reveal for dashboard / account cards: a short fade and 14px rise, once */
+.ec-anim .ec-reveal {
+    opacity: 0;
+    transform: translateY(14px);
+    transition: opacity 0.5s ease var(--ec-d, 0ms),
+                transform 0.6s cubic-bezier(0.22, 1, 0.36, 1) var(--ec-d, 0ms);
+}
+.ec-anim .ec-reveal.ec-in {
+    opacity: 1;
+    transform: none;
+}
+.ec-anim .ec-row-reveal {
+    opacity: 0;
+    transform: translateY(12px);
+    transition: opacity 0.4s ease var(--ec-rd, 0ms),
+                transform 0.45s cubic-bezier(0.22, 1, 0.36, 1) var(--ec-rd, 0ms);
+}
+.ec-anim .ec-row-reveal.ec-row-in {
+    opacity: 1;
+    transform: none;
+}
+
+/* Buttons: a quick press feedback, nothing more */
+.ec-motion .btn-primary, .ec-motion .btn-success, .ec-motion .ec-btn-primary {
+    transition: transform 0.12s ease, background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+.ec-motion .btn-primary:active, .ec-motion .btn-success:active, .ec-motion .ec-btn-primary:active {
+    transform: scale(0.97);
+}
+
+.ec-motion table tbody tr {
+    transition: background-color 0.18s ease;
+}
+.ec-motion table tbody tr:hover {
+    background-color: #f8fafc;
+}
+.ec-motion .alert {
+    animation: ecFadeUp 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.modal.show .modal-dialog {
+    animation: ecFadeUp 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Back-to-top button */
+.ec-back-top {
+    position: fixed;
+    right: 1.25rem;
+    bottom: 1.25rem;
+    z-index: 1090;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #2563eb;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.10);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1rem;
+    cursor: pointer;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(12px);
+    transition: opacity 0.25s ease, transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.3s,
+                background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+.ec-back-top.visible {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+    transition: opacity 0.25s ease, transform 0.3s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s,
+                background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+.ec-back-top:hover {
+    background: #2563eb;
+    color: #ffffff;
+    border-color: #2563eb;
+}
+
+@keyframes ecFadeUp {
+    from { opacity: 0; transform: translateY(10px); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes ecBadgeBump {
+    0% { transform: scale(1); }
+    45% { transform: scale(1.3); }
+    100% { transform: scale(1); }
+}
+@keyframes ecCartNudge {
+    0%, 100% { transform: none; }
+    45% { transform: scale(1.12); }
+}
+@keyframes ecTicker {
+    from { transform: translateX(0); }
+    to { transform: translateX(-50%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .ec-header, .ec-cart-badge, [data-cart-target] > i,
+    .ec-anim .ec-reveal, .ec-anim .ec-row-reveal,
+    .alert, .modal.show .modal-dialog, .ec-back-top,
+    .btn-primary, .btn-success, .ec-btn-primary {
+        transition: none !important;
+        animation: none !important;
+    }
+    .ec-anim .ec-reveal, .ec-anim .ec-row-reveal {
+        opacity: 1 !important;
+        transform: none !important;
+    }
+    /* the strip stands still; it can be scrolled sideways instead */
+    .ec-ticker-move {
+        animation: none;
+        width: auto;
+        overflow-x: auto;
+        scrollbar-width: none;
+    }
+    .ec-ticker-move::-webkit-scrollbar {
+        display: none;
+    }
+    .ec-ticker-list {
+        min-width: max-content;
+        justify-content: flex-start;
+    }
+    .ec-ticker-list[aria-hidden="true"], .ec-ticker-toggle {
+        display: none;
+    }
+}
+/* Chat assistant styles live in css/chatbot.css (loaded by js/chatbot.js). */

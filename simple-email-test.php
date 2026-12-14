@@ -1,4 +1,8 @@
 <?php
+// Developer page: opening it sends a real email, so only logged-in admins may open it
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 error_reporting(E_ALL);
 ini_set('display_errors', 1);
 

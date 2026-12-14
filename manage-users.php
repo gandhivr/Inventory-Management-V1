@@ -8,6 +8,8 @@ session_start();
 // PDO (PHP Data Objects) provides secure database access with prepared statements
 // This file typically contains database credentials and connection configuration
 require_once 'config/database.php';
+require_once 'includes/address-helpers.php';
+require_once 'includes/activity.php'; // activity_log()
 
 // Check if user is logged in and has admin privileges
 // Only admin users should be able to manage other users
@@ -62,13 +64,29 @@ if (isset($_POST['add_user'])) {
     // Create user if no errors
     if (empty($errors)) {
         try {
+            $pdo->beginTransaction();
             $hashed_password = password_hash($password, PASSWORD_DEFAULT);
             $stmt = $pdo->prepare("INSERT INTO users (name, username, email, password, role, status) VALUES (?, ?, ?, ?, ?, 'active')");
             $stmt->execute([$name, $username, $email, $hashed_password, $role]);
+            $new_user_id = (int) $pdo->lastInsertId();
+
+            $profile_phone = trim($_POST['phone'] ?? '');
+            $profile_address = trim($_POST['address'] ?? '');
+            $profile_company = trim($_POST['company_name'] ?? '');
+            if ($role === 'buyer' && ($profile_address !== '' || $profile_phone !== '')) {
+                saveBuyerProfile($pdo, $new_user_id, $profile_address, $profile_phone);
+            } elseif ($role === 'supplier' && ($profile_company !== '' || $profile_address !== '' || $profile_phone !== '')) {
+                saveSupplierProfile($pdo, $new_user_id, $profile_company ?: $name, $profile_address, $profile_phone);
+            }
+            activity_log($pdo, 'user.create', 'user', $new_user_id, $username . ' (' . $role . ')');
+            $pdo->commit();
             
             $_SESSION['message'] = "User created successfully!";
             $_SESSION['msg_type'] = "success";
         } catch (PDOException $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             $_SESSION['message'] = "Error creating user: " . $e->getMessage();
             $_SESSION['msg_type'] = "danger";
         }
@@ -142,22 +160,32 @@ if (isset($_POST['update_user'])) {
     // Only proceed with database update if all validation passes
     if (empty($errors)) {
         try {
-            // Update user record with new information
-            // Prepared statement prevents SQL injection attacks
-            // If status is being changed to inactive, set deleted_at timestamp
+            $pdo->beginTransaction();
             if ($status === 'inactive') {
                 $stmt = $pdo->prepare("UPDATE users SET name = ?, username = ?, email = ?, role = ?, status = ?, deleted_at = NOW() WHERE id = ?");
                 $stmt->execute([$name, $username, $email, $role, $status, $user_id]);
             } else {
-                // If status is active, clear deleted_at timestamp
                 $stmt = $pdo->prepare("UPDATE users SET name = ?, username = ?, email = ?, role = ?, status = ?, deleted_at = NULL WHERE id = ?");
                 $stmt->execute([$name, $username, $email, $role, $status, $user_id]);
             }
+
+            $profile_phone = trim($_POST['phone'] ?? '');
+            $profile_address = trim($_POST['address'] ?? '');
+            $profile_company = trim($_POST['company_name'] ?? '');
+            if ($role === 'buyer') {
+                saveBuyerProfile($pdo, (int) $user_id, $profile_address, $profile_phone);
+            } elseif ($role === 'supplier') {
+                saveSupplierProfile($pdo, (int) $user_id, $profile_company ?: $name, $profile_address, $profile_phone);
+            }
+            activity_log($pdo, 'user.update', 'user', (int) $user_id, $username . ' (' . $role . ', ' . $status . ')');
+            $pdo->commit();
             
-            // Set success message in session for display after redirect
             $_SESSION['message'] = "User updated successfully!";
-            $_SESSION['msg_type'] = "success"; // Bootstrap alert class
+            $_SESSION['msg_type'] = "success";
         } catch (PDOException $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             // Handle database update errors
             $_SESSION['message'] = "Error updating user: " . $e->getMessage();
             $_SESSION['msg_type'] = "danger";
@@ -188,6 +216,8 @@ try {
         // Show only inactive users
         // LEFT JOIN gets profile data even if profile doesn't exist
         // ORDER BY deleted_at DESC shows most recently deactivated first
+        // Every status except 'active' is listed here ('inactive' and the older 'blocked'),
+        // because login refuses all of them and the admin must be able to see and reactivate them
         $stmt = $pdo->query("
             SELECT u.id, u.name, u.username, u.email, u.role, u.status, u.created_at, u.deleted_at,
                    bp.address as buyer_address, bp.phone as buyer_phone,
@@ -195,7 +225,7 @@ try {
             FROM users u
             LEFT JOIN buyer_profile bp ON u.id = bp.user_id
             LEFT JOIN supplier_profile sp ON u.id = sp.user_id
-            WHERE u.status = 'inactive'
+            WHERE (u.status IS NULL OR u.status <> 'active')
             ORDER BY u.deleted_at DESC
         ");
     } else {
@@ -228,7 +258,8 @@ try {
     // Count active users for "View Active Users" button
     $active_count = $pdo->query("SELECT COUNT(*) FROM users WHERE status = 'active'")->fetchColumn();
     // Count inactive users for "View Inactive Users" button
-    $inactive_count = $pdo->query("SELECT COUNT(*) FROM users WHERE status = 'inactive'")->fetchColumn();
+    // Uses the same condition as the inactive list above, so blocked users are counted too
+    $inactive_count = $pdo->query("SELECT COUNT(*) FROM users WHERE status IS NULL OR status <> 'active'")->fetchColumn();
 } catch (PDOException $e) {
     // Set counts to zero if database error occurs
     $active_count = 0;
@@ -247,317 +278,47 @@ try {
     <!-- Font Awesome icons library for UI icons -->
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <!-- Unified Dashboard CSS -->
-    <link rel="stylesheet" href="css/professional-admin.css?v=<?php echo time(); ?>">
+    <link rel="stylesheet" href="css/professional-admin.css?v=3">
     <style>
-        /* Professional Manage Users CSS */
-        body {
-            background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%) !important;
-            background-attachment: fixed !important;
-            color: #f8fafc !important;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
-            min-height: 100vh !important;
-        }
-        
-        /* Professional Grid Background */
-        body::before {
-            content: '';
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background-image: 
-                linear-gradient(rgba(99, 102, 241, 0.03) 1px, transparent 1px),
-                linear-gradient(90deg, rgba(99, 102, 241, 0.03) 1px, transparent 1px);
-            background-size: 40px 40px;
-            pointer-events: none;
-            z-index: 0;
-        }
-        
-        .container-fluid {
-            position: relative;
-            z-index: 1;
-        }
-        
-        /* Navigation Styling */
-        .navbar-custom {
-            background: rgba(15, 23, 42, 0.9) !important;
-            backdrop-filter: blur(20px) !important;
-            border-bottom: 1px solid rgba(99, 102, 241, 0.2) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-        }
-        
-        .navbar-brand {
-            color: #f8fafc !important;
-            font-weight: 800 !important;
-            font-size: 1.5rem !important;
-        }
-        
-        .navbar-brand i {
-            color: #6366f1 !important;
-            filter: drop-shadow(0 0 8px rgba(99, 102, 241, 0.4)) !important;
-        }
-        
-        /* Table Container */
-        .table-container {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1rem !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-            overflow: hidden !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        /* Table Styling */
-        .table {
-            color: #f8fafc !important;
-            background: transparent !important;
-            margin-bottom: 0 !important;
-        }
-        
-        .table th {
-            color: #f8fafc !important;
-            background: rgba(99, 102, 241, 0.1) !important;
-            border-color: rgba(99, 102, 241, 0.2) !important;
-            font-weight: 600 !important;
-            text-transform: uppercase !important;
-            letter-spacing: 0.05em !important;
-            font-size: 0.875rem !important;
-            padding: 1rem 0.75rem !important;
-        }
-        
-        .table th i {
-            color: #6366f1 !important;
-            margin-right: 0.5rem !important;
-        }
-        
-        .table td {
-            color: #f8fafc !important;
-            border-color: rgba(255, 255, 255, 0.05) !important;
-            padding: 1rem 0.75rem !important;
-            vertical-align: middle !important;
-        }
-        
-        .table-hover tbody tr:hover {
-            background: rgba(99, 102, 241, 0.08) !important;
-            color: #f8fafc !important;
-            transform: translateX(2px) !important;
-            transition: all 0.3s ease !important;
-        }
-        
-        .table-hover tbody tr:hover td {
-            color: #f8fafc !important;
-        }
-        /* CRITICAL TEXT VISIBILITY FIXES */
-        
-        /* Force text to be visible except in form inputs */
-        *:not(input):not(select):not(textarea):not(option), 
-        *:not(input):not(select):not(textarea):not(option)::before, 
-        *:not(input):not(select):not(textarea):not(option)::after {
-            color: #f8fafc !important;
-        }
-        
-        /* Form field styling */
-        .modal input.form-control,
-        .modal select.form-control,
-        .modal textarea.form-control,
-        #addUserModal input.form-control,
-        #addUserModal select.form-control,
-        #editUserModal input.form-control,
-        #editUserModal select.form-control {
-            background: #ffffff !important;
-            color: #1f2937 !important;
-            border: 1px solid #d1d5db !important;
-        }
-        
-        .modal label.form-label,
-        #addUserModal label.form-label,
-        #editUserModal label.form-label {
-            color: #1f2937 !important;
-            font-weight: 600 !important;
-        }
-        
-        .modal-content {
-            background: #ffffff !important;
-            color: #1f2937 !important;
-        }
-        
-        .modal-header {
-            background: #f3f4f6 !important;
-            border-bottom: 1px solid #e5e7eb !important;
-        }
-        
-        .modal-title {
-            color: #1f2937 !important;
-        }
-        
-        .modal-body {
-            background: #ffffff !important;
-        }
-        
-        .modal-body .alert {
-            color: #1f2937 !important;
-        }
-        
-        .modal-footer {
-            background: #f3f4f6 !important;
-            border-top: 1px solid #e5e7eb !important;
-        }
-        
-        /* Ensure small text in modals is visible */
-        .modal small.text-muted {
-            color: #6b7280 !important;
-        }
-        
-        /* Force table text visibility */
-        .table, .table *, .table td, .table th {
-            color: #f8fafc !important;
-            background: transparent !important;
-        }
-        
-        /* Force table header visibility */
-        .table thead th {
-            color: #f8fafc !important;
-            background: rgba(99, 102, 241, 0.1) !important;
-            font-weight: 700 !important;
-        }
-        
-        /* Force table body text visibility */
-        .table tbody td {
-            color: #f8fafc !important;
-            font-size: 0.95rem !important;
-        }
-        
-        /* Force user name visibility */
-        .table .fw-bold, .table strong {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-        }
-        
-        /* Force small text visibility */
-        .table small, .table .text-muted {
-            color: #cbd5e1 !important;
-        }
-        
-        /* Force badge text visibility */
-        .badge {
-            color: white !important;
-            font-weight: 600 !important;
-        }
-        
-        /* Force card text visibility */
-        .card, .card-body, .card-header {
-            background: rgba(30, 41, 59, 0.95) !important;
-            color: #f8fafc !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-        }
-        
-        .card-header h5 {
-            color: #f8fafc !important;
-        }
-        
-        /* Force alert text visibility */
-        .alert {
-            color: #1f2937 !important;
-        }
-        
-        /* Force button text visibility */
-        .btn {
-            color: white !important;
-            font-weight: 600 !important;
-        }
-        
-        /* Custom CSS for user avatar circles */
         .user-avatar {
-            width: 40px;
-            height: 40px;
+            width: 38px;
+            height: 38px;
             border-radius: 50%;
-            background: linear-gradient(45deg, #6366f1, #4f46e5);
-            display: flex;
+            background: #eff6ff;
+            color: #2563eb;
+            display: inline-flex;
             align-items: center;
             justify-content: center;
-            color: white !important;
-            font-weight: bold;
-            margin-right: 12px;
+            font-weight: 700;
+            border: 1px solid #bfdbfe;
         }
-        
-        /* User info styling */
-        .user-info .fw-bold {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-        }
-        
-        .user-info .text-muted {
-            color: #cbd5e1 !important;
-        }
-        
-        /* Styling for inactive user rows */
-        .inactive-row {
-            background-color: rgba(251, 191, 36, 0.1) !important;
-            opacity: 0.8;
-        }
-        
-        .inactive-row td {
-            color: #cbd5e1 !important;
-        }
-        
-        /* Role badge styling */
         .role-badge {
+            padding: 0.3rem 0.65rem;
+            border-radius: 999px;
             font-size: 0.75rem;
-            color: white !important;
-            font-weight: 600 !important;
+            font-weight: 600;
+            text-transform: capitalize;
         }
-        
-        /* Override Bootstrap text utilities */
-        .text-success { color: #10b981 !important; }
-        .text-warning { color: #f59e0b !important; }
-        .text-danger { color: #ef4444 !important; }
-        .text-primary { color: #3b82f6 !important; }
-        .text-secondary { color: #6b7280 !important; }
-        .text-muted { color: #cbd5e1 !important; }
-        .text-dark { color: #f8fafc !important; }
-        .text-light { color: #f8fafc !important; }
-        
-        /* Force visibility for specific elements */
-        .d-flex .fw-bold {
-            color: #f8fafc !important;
+        .inactive-row {
+            background-color: #fef2f2 !important;
+            opacity: 0.85;
         }
-        
-        .d-flex small {
-            color: #cbd5e1 !important;
+        .table-dark th {
+            background: #f1f5f9 !important;
+            color: #0f172a !important;
+            border-color: #e2e8f0 !important;
         }
-        
-        /* Empty state styling */
-        .text-center h4 {
-            color: #f8fafc !important;
-        }
-        
-        .text-center p {
-            color: #cbd5e1 !important;
-        }
-        
-        /* Force all text in table cells to be visible */
-        .table td div {
-            color: inherit !important;
-        }
-        
-        .table td div .fw-bold {
-            color: #f8fafc !important;
-        }
-        
-        .table td div small {
-            color: #cbd5e1 !important;
-        }
-        
-        /* Profile info styling */
-        .table td small i {
-            color: #6366f1 !important;
-            margin-right: 0.25rem !important;
+        #addUserModal .modal-content,
+        #editUserModal .modal-content {
+            background: #ffffff;
+            color: #0f172a;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
         }
     </style>
 </head>
-<body>
+<body class="bg-light">
+    <?php include 'includes/navbar.php'; ?>
     <div class="container-fluid mt-4">
         <!-- Header -->
         <!-- Page title with icon for visual identification -->
@@ -679,7 +440,8 @@ try {
                                                             <!-- Username with XSS protection -->
                                                             <small class="text-muted"><?php echo htmlspecialchars($user['username']); ?></small><br>
                                                             <!-- Email address with XSS protection -->
-                                                            <small class="text-muted"><?php echo htmlspecialchars($user['email']); ?></small>
+                                                            <!-- email column can be NULL; ?? '' avoids a PHP 8.1 "Deprecated" notice -->
+                                                            <small class="text-muted"><?php echo htmlspecialchars($user['email'] ?? ''); ?></small>
                                                         </div>
                                                     </div>
                                                 </td>
@@ -714,6 +476,9 @@ try {
                                                 <td>
                                                     <?php if ($user['status'] == 'active'): ?>
                                                         <span class="badge bg-success">Active</span>
+                                                    <?php elseif ($user['status'] == 'blocked'): ?>
+                                                        <!-- 'blocked' is an older status value; these users cannot log in either -->
+                                                        <span class="badge bg-danger">Blocked</span>
                                                     <?php else: ?>
                                                         <span class="badge bg-warning">Inactive</span>
                                                     <?php endif; ?>
@@ -721,31 +486,31 @@ try {
                                                 <!-- Profile information column - role-specific data -->
                                                 <td>
                                                     <?php if ($user['role'] == 'buyer'): ?>
-                                                        <!-- Display buyer profile information -->
                                                         <small class="text-muted">
-                                                            <?php if ($user['buyer_address']): ?>
-                                                                <!-- Truncated address with home icon -->
-                                                                <i class="fas fa-home"></i> <?php echo htmlspecialchars(substr($user['buyer_address'], 0, 30)) . '...'; ?><br>
+                                                            <?php if (!empty($user['buyer_address'])): ?>
+                                                                <i class="fas fa-map-marker-alt text-primary"></i> <?php echo htmlspecialchars($user['buyer_address']); ?><br>
+                                                            <?php else: ?>
+                                                                <span class="badge bg-warning text-dark">No address</span><br>
                                                             <?php endif; ?>
-                                                            <?php if ($user['buyer_phone']): ?>
-                                                                <!-- Phone number with phone icon -->
+                                                            <?php if (!empty($user['buyer_phone'])): ?>
                                                                 <i class="fas fa-phone"></i> <?php echo htmlspecialchars($user['buyer_phone']); ?>
                                                             <?php endif; ?>
                                                         </small>
                                                     <?php elseif ($user['role'] == 'supplier'): ?>
-                                                        <!-- Display supplier profile information -->
                                                         <small class="text-muted">
-                                                            <?php if ($user['company_name']): ?>
-                                                                <!-- Company name with building icon -->
-                                                                <i class="fas fa-building"></i> <?php echo htmlspecialchars($user['company_name']); ?><br>
+                                                            <?php if (!empty($user['company_name'])): ?>
+                                                                <i class="fas fa-building"></i> <strong><?php echo htmlspecialchars($user['company_name']); ?></strong><br>
                                                             <?php endif; ?>
-                                                            <?php if ($user['supplier_phone']): ?>
-                                                                <!-- Phone number with phone icon -->
+                                                            <?php if (!empty($user['supplier_address'])): ?>
+                                                                <i class="fas fa-warehouse text-primary"></i> <?php echo htmlspecialchars($user['supplier_address']); ?><br>
+                                                            <?php else: ?>
+                                                                <span class="badge bg-warning text-dark">No address</span><br>
+                                                            <?php endif; ?>
+                                                            <?php if (!empty($user['supplier_phone'])): ?>
                                                                 <i class="fas fa-phone"></i> <?php echo htmlspecialchars($user['supplier_phone']); ?>
                                                             <?php endif; ?>
                                                         </small>
                                                     <?php else: ?>
-                                                        <!-- Admin accounts don't have extended profile -->
                                                         <small class="text-muted">Admin Account</small>
                                                     <?php endif; ?>
                                                 </td>
@@ -788,15 +553,21 @@ try {
                                                         <?php else: ?>
                                                             <!-- Actions for active users -->
                                                             <!-- Edit user button (triggers JavaScript modal) -->
+                                                            <?php
+                                                                $edit_phone = $user['role'] === 'supplier' ? ($user['supplier_phone'] ?? '') : ($user['buyer_phone'] ?? '');
+                                                                $edit_address = $user['role'] === 'supplier' ? ($user['supplier_address'] ?? '') : ($user['buyer_address'] ?? '');
+                                                            ?>
                                                             <button class="btn btn-sm btn-primary" 
-                                                                    onclick="editUser(
-                                                                        <?php echo $user['id']; ?>, 
-                                                                        '<?php echo addslashes($user['name']); ?>', 
-                                                                        '<?php echo addslashes($user['username']); ?>', 
-                                                                        '<?php echo addslashes($user['email']); ?>', 
-                                                                        '<?php echo $user['role']; ?>', 
-                                                                        '<?php echo $user['status']; ?>'
-                                                                    )"
+                                                                    data-id="<?php echo $user['id']; ?>"
+                                                                    data-name="<?php echo htmlspecialchars($user['name'], ENT_QUOTES); ?>"
+                                                                    data-username="<?php echo htmlspecialchars($user['username'], ENT_QUOTES); ?>"
+                                                                    data-email="<?php echo htmlspecialchars($user['email'] ?? '', ENT_QUOTES); ?>"
+                                                                    data-role="<?php echo htmlspecialchars($user['role'], ENT_QUOTES); ?>"
+                                                                    data-status="<?php echo htmlspecialchars($user['status'], ENT_QUOTES); ?>"
+                                                                    data-company="<?php echo htmlspecialchars($user['company_name'] ?? '', ENT_QUOTES); ?>"
+                                                                    data-phone="<?php echo htmlspecialchars($edit_phone, ENT_QUOTES); ?>"
+                                                                    data-address="<?php echo htmlspecialchars($edit_address, ENT_QUOTES); ?>"
+                                                                    onclick="editUserFromBtn(this)"
                                                                     title="Edit User">
                                                                 <i class="fas fa-edit"></i>
                                                             </button>
@@ -869,12 +640,28 @@ try {
                                 
                                 <div class="mb-3">
                                     <label for="add_role" class="form-label">Role</label>
-                                    <select class="form-control" name="role" id="add_role" required>
+                                    <select class="form-control" name="role" id="add_role" onchange="toggleProfileSection('add')" required>
                                         <option value="">Select Role</option>
                                         <option value="buyer">Buyer</option>
                                         <option value="supplier">Supplier</option>
                                         <option value="admin">Admin</option>
                                     </select>
+                                </div>
+
+                                <div id="add_company_wrap" class="mb-3" style="display: none;">
+                                    <label for="add_company" class="form-label">Store / Company Name</label>
+                                    <input type="text" class="form-control" name="company_name" id="add_company" placeholder="Business or Store Name">
+                                </div>
+
+                                <div id="add_contact_wrap" style="display: none;">
+                                    <div class="mb-3">
+                                        <label for="add_phone" class="form-label">Phone Number</label>
+                                        <input type="text" class="form-control" name="phone" id="add_phone" placeholder="Contact phone">
+                                    </div>
+                                    <div class="mb-3">
+                                        <label for="add_address" class="form-label">Delivery / Warehouse Address</label>
+                                        <textarea class="form-control" name="address" id="add_address" rows="2" placeholder="Street, City, State, PIN"></textarea>
+                                    </div>
                                 </div>
                                 
                                 <div class="alert alert-info">
@@ -940,11 +727,27 @@ try {
                                 <!-- Role selection dropdown -->
                                 <div class="mb-3">
                                     <label for="edit_role" class="form-label">Role</label>
-                                    <select class="form-control" name="role" id="edit_role" required>
+                                    <select class="form-control" name="role" id="edit_role" onchange="toggleProfileSection('edit')" required>
                                         <option value="buyer">Buyer</option>
                                         <option value="supplier">Supplier</option>
                                         <option value="admin">Admin</option>
                                     </select>
+                                </div>
+
+                                <div id="edit_company_wrap" class="mb-3" style="display: none;">
+                                    <label for="edit_company" class="form-label">Store / Company Name</label>
+                                    <input type="text" class="form-control" name="company_name" id="edit_company">
+                                </div>
+
+                                <div id="edit_contact_wrap" style="display: none;">
+                                    <div class="mb-3">
+                                        <label for="edit_phone" class="form-label">Phone Number</label>
+                                        <input type="text" class="form-control" name="phone" id="edit_phone">
+                                    </div>
+                                    <div class="mb-3">
+                                        <label for="edit_address" class="form-label">Delivery / Warehouse Address</label>
+                                        <textarea class="form-control" name="address" id="edit_address" rows="2"></textarea>
+                                    </div>
                                 </div>
                                 
                                 <!-- Status selection dropdown -->
@@ -990,18 +793,24 @@ try {
             }, 500);
         }
         
-        // Function to populate edit user modal with current user data
-        // Called when edit button is clicked on any user row
-        function editUser(id, name, username, email, role, status) {
-            // Fill form fields with current user data
-            document.getElementById('edit_user_id').value = id; // Hidden user ID field
-            document.getElementById('edit_name').value = name; // User's full name
-            document.getElementById('edit_username').value = username; // Username
-            document.getElementById('edit_email').value = email; // Email address
-            document.getElementById('edit_role').value = role; // User role dropdown
-            document.getElementById('edit_status').value = status; // Status dropdown
-            
-            // Show the modal using Bootstrap's JavaScript API
+        function toggleProfileSection(prefix) {
+            const role = document.getElementById(prefix + '_role').value;
+            document.getElementById(prefix + '_company_wrap').style.display = (role === 'supplier') ? 'block' : 'none';
+            document.getElementById(prefix + '_contact_wrap').style.display = (role === 'buyer' || role === 'supplier') ? 'block' : 'none';
+        }
+
+        function editUserFromBtn(btn) {
+            document.getElementById('edit_user_id').value = btn.dataset.id;
+            document.getElementById('edit_name').value = btn.dataset.name;
+            document.getElementById('edit_username').value = btn.dataset.username;
+            document.getElementById('edit_email').value = btn.dataset.email;
+            document.getElementById('edit_role').value = btn.dataset.role;
+            document.getElementById('edit_status').value = btn.dataset.status;
+            document.getElementById('edit_company').value = btn.dataset.company || '';
+            document.getElementById('edit_phone').value = btn.dataset.phone || '';
+            document.getElementById('edit_address').value = btn.dataset.address || '';
+            toggleProfileSection('edit');
+
             var modal = new bootstrap.Modal(document.getElementById('editUserModal'));
             modal.show();
         }

@@ -8,6 +8,10 @@ session_start();
 // PDO (PHP Data Objects) provides secure database connectivity with prepared statements
 // This file typically contains database credentials and connection setup
 require_once 'config/database.php';
+require_once 'includes/address-helpers.php';
+require_once 'includes/csrf.php';   // token for the buyer's "Cancel order" form
+require_once 'includes/orders.php'; // tracking timeline + status labels
+ensureOrderShippingColumns($pdo);
 
 // Check if user is logged in
 // Basic authentication check - all users (admin, buyer, supplier) must be logged in
@@ -42,45 +46,39 @@ if ($order_id <= 0) {
 try {
     // Role-based query execution with different access levels
     if ($user_role === 'admin') {
-        // Admin can view all orders
-        // Admins have unrestricted access to all order information in the system
-        // JOIN with users table to get buyer information for display
         $stmt = $pdo->prepare("
-            SELECT o.*, u.username as buyer_name, u.email as buyer_email 
+            SELECT o.*, u.username as buyer_name, u.name as buyer_full_name, u.email as buyer_email,
+                   bp.address as profile_address, bp.phone as profile_phone
             FROM orders o 
             JOIN users u ON o.user_id = u.id 
+            LEFT JOIN buyer_profile bp ON u.id = bp.user_id
             WHERE o.id = ?
         ");
-        $stmt->execute([$order_id]); // Only need order ID since admin can see everything
+        $stmt->execute([$order_id]);
         
     } elseif ($user_role === 'buyer') {
-        // Buyer can only view their own orders
-        // Security measure: buyers cannot access other buyers' order details
-        // Additional WHERE clause restricts access to orders belonging to current user
         $stmt = $pdo->prepare("
-            SELECT o.*, u.username as buyer_name, u.email as buyer_email 
+            SELECT o.*, u.username as buyer_name, u.name as buyer_full_name, u.email as buyer_email,
+                   bp.address as profile_address, bp.phone as profile_phone
             FROM orders o 
             JOIN users u ON o.user_id = u.id 
+            LEFT JOIN buyer_profile bp ON u.id = bp.user_id
             WHERE o.id = ? AND o.user_id = ?
         ");
-        $stmt->execute([$order_id, $user_id]); // Both order ID and user ID for security
+        $stmt->execute([$order_id, $user_id]);
         
     } else {
-        // Supplier can view orders containing their products
-        // Suppliers can only see orders that include products they supply
-        // DISTINCT prevents duplicate order records if multiple products from same supplier
-        // JOIN with order_items and products tables to filter by supplier ownership
-        //DISTINCT prevents duplicate rows if an order contains multiple products from the same supplier
-        //o.* retrieves all order fields (id, total_amount, status, created_at, etc.)
         $stmt = $pdo->prepare("
-            SELECT DISTINCT o.*, u.username as buyer_name, u.email as buyer_email 
+            SELECT DISTINCT o.*, u.username as buyer_name, u.name as buyer_full_name, u.email as buyer_email,
+                   bp.address as profile_address, bp.phone as profile_phone
             FROM orders o 
             JOIN users u ON o.user_id = u.id 
+            LEFT JOIN buyer_profile bp ON u.id = bp.user_id
             JOIN order_items oi ON o.id = oi.order_id 
             JOIN products p ON oi.product_id = p.id 
             WHERE o.id = ? AND p.supplier_id = ?
         ");
-        $stmt->execute([$order_id, $user_id]); // Filter by supplier's products only
+        $stmt->execute([$order_id, $user_id]);
     }
     
     // Fetch the order record as associative array
@@ -99,36 +97,39 @@ try {
     // After confirming order access, fetch the items within that order
     // Access control continues at item level for suppliers
     if ($user_role === 'supplier') {
-        // Supplier sees only their products in the order
-        // Even if order contains products from multiple suppliers,
-        // each supplier only sees their own products for security/privacy
         $stmt = $pdo->prepare("
-            SELECT oi.*, p.name, p.image, u.username as supplier_name 
+            SELECT oi.*, p.name, p.image, u.username as supplier_name,
+                   COALESCE(NULLIF(sp.company_name, ''), u.username) as supplier_store,
+                   sp.address as supplier_address, sp.phone as supplier_phone
             FROM order_items oi 
             JOIN products p ON oi.product_id = p.id 
             JOIN users u ON p.supplier_id = u.id 
+            LEFT JOIN supplier_profile sp ON u.id = sp.user_id
             WHERE oi.order_id = ? AND p.supplier_id = ?
         ");
-        $stmt->execute([$order_id, $user_id]); // Filter items by supplier ownership
+        $stmt->execute([$order_id, $user_id]);
         
     } else {
-        // Admin and buyer see all items in the order
-        // Admins need full visibility for management purposes
-        // Buyers need to see all items in their own orders
         $stmt = $pdo->prepare("
-            SELECT oi.*, p.name, p.image, u.username as supplier_name 
+            SELECT oi.*, p.name, p.image, u.username as supplier_name,
+                   COALESCE(NULLIF(sp.company_name, ''), u.username) as supplier_store,
+                   sp.address as supplier_address, sp.phone as supplier_phone
             FROM order_items oi 
             JOIN products p ON oi.product_id = p.id 
             JOIN users u ON p.supplier_id = u.id 
+            LEFT JOIN supplier_profile sp ON u.id = sp.user_id
             WHERE oi.order_id = ?
         ");
-        $stmt->execute([$order_id]); // No additional filtering needed
+        $stmt->execute([$order_id]);
     }
     
     // Fetch all order items as associative array
     // This will contain different items based on user role and permissions
     $order_items = $stmt->fetchAll(PDO::FETCH_ASSOC);
-    
+
+    // Steps for the tracking timeline (Order placed -> Processing -> Shipped -> Delivered)
+    $timeline = order_timeline($pdo, $order);
+
 } catch (PDOException $e) {
     // Handle any database errors gracefully
     // Don't expose technical error details to users for security
@@ -144,6 +145,8 @@ try {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Order Details - Inventory Management System</title>
+    <link rel="stylesheet" href="css/store-buyer.css?v=3">
+    <script src="js/store-buyer.js?v=1" defer></script>
     <style>
         /* Complete Order Details CSS */
         * {
@@ -227,7 +230,7 @@ try {
         }
 
         /* Header */
-        header {
+        header:not(.ec-header) {
             background: var(--primary-gradient);
             padding: var(--space-lg) 0;
             box-shadow: var(--shadow-md);
@@ -236,13 +239,13 @@ try {
             z-index: 1000;
         }
 
-        header .container {
+        header:not(.ec-header) .container {
             display: flex;
             justify-content: space-between;
             align-items: center;
         }
 
-        header h1 {
+        header:not(.ec-header) h1 {
             color: var(--white);
             font-size: 1.75rem;
             font-weight: 700;
@@ -250,19 +253,19 @@ try {
             align-items: center;
         }
 
-        header h1::before {
+        header:not(.ec-header) h1::before {
             content: "📦";
             margin-right: var(--space-sm);
         }
 
-        nav {
+        nav:not(.ec-nav-links):not(.ec-cats) {
             display: flex;
             gap: var(--space-sm);
             align-items: center;
             flex-wrap: wrap;
         }
 
-        nav a {
+        nav:not(.ec-nav-links):not(.ec-cats) a {
             color: rgba(255, 255, 255, 0.9);
             text-decoration: none;
             padding: var(--space-sm) var(--space-md);
@@ -271,12 +274,12 @@ try {
             transition: all var(--transition-fast);
         }
 
-        nav a:hover {
+        nav:not(.ec-nav-links):not(.ec-cats) a:hover {
             color: var(--white);
             background: rgba(255, 255, 255, 0.15);
         }
 
-        nav span {
+        nav:not(.ec-nav-links):not(.ec-cats) span {
             background: rgba(255, 255, 255, 0.15);
             color: var(--white);
             padding: var(--space-sm) var(--space-md);
@@ -314,6 +317,27 @@ try {
         .page-header h2::before {
             content: "📋";
             font-size: 1.75rem;
+        }
+
+        /* Alert Messages (result of "Update Status", sent back in the URL) */
+        .alert {
+            padding: var(--space-md) var(--space-lg);
+            border-radius: var(--radius-lg);
+            margin-bottom: var(--space-xl);
+            font-weight: 600;
+            box-shadow: var(--shadow-sm);
+        }
+
+        .alert-success {
+            background: #d1fae5;
+            color: #065f46;
+            border: 1px solid var(--success-color);
+        }
+
+        .alert-error {
+            background: #fee2e2;
+            color: #991b1b;
+            border: 1px solid var(--danger-color);
         }
 
         /* Order Info Grid */
@@ -711,25 +735,8 @@ try {
     </style>
 </head>
 <body>
+    <?php include 'includes/navbar.php'; ?>
     <div class="container">
-        <header>
-            <h1>Inventory Management System</h1>
-            <nav>
-                <a href="index.php">Home</a>
-                <?php if ($user_role === 'admin'): ?>
-                    <a href="admin-dashboard.php">Dashboard</a>
-                    <a href="admin-orders.php">All Orders</a>
-                <?php elseif ($user_role === 'buyer'): ?>
-                    <a href="buyer-dashboard.php">Dashboard</a>
-                    <a href="buyer-orders.php">My Orders</a>
-                <?php else: ?>
-                    <a href="supplier-dashboard.php">Dashboard</a>
-                    <a href="supplier-orders.php">Orders</a>
-                <?php endif; ?>
-                <span>Welcome, <?php echo htmlspecialchars($_SESSION['username']); ?> (<?php echo ucfirst($user_role); ?>)</span>
-                <a href="logout.php">Logout</a>
-            </nav>
-        </header>
 
         <main class="fade-in">
             <!-- Page Header -->
@@ -743,6 +750,38 @@ try {
                     <a href="supplier-orders.php" class="btn">← Back to Orders</a>
                 <?php endif; ?>
             </div>
+
+            <!-- Success / error message sent back by update-order-status.php (or edit-order.php) -->
+            <!-- htmlspecialchars() because the text comes from the URL and could be changed by anyone -->
+            <?php if (isset($_GET['success']) && is_string($_GET['success']) && $_GET['success'] !== ''): ?>
+                <div class="alert alert-success"><?php echo htmlspecialchars($_GET['success']); ?></div>
+            <?php endif; ?>
+            <?php if (isset($_GET['error']) && is_string($_GET['error']) && $_GET['error'] !== ''): ?>
+                <div class="alert alert-error"><?php echo htmlspecialchars($_GET['error']); ?></div>
+            <?php endif; ?>
+
+            <!-- Tracking timeline: every role sees where the order is -->
+            <?php $od_status_info = order_status_info($order['status'] ?? 'pending'); ?>
+            <section class="od-track-card" aria-labelledby="trackTitle">
+                <div class="od-track-head">
+                    <h3 id="trackTitle">Order tracking</h3>
+                    <?php echo order_status_badge($order['status'] ?? 'pending'); ?>
+                </div>
+                <p class="od-track-help"><?php echo htmlspecialchars($od_status_info['help']); ?></p>
+                <?php echo order_render_timeline($timeline); ?>
+                <?php if ($user_role === 'buyer' && order_buyer_can_cancel($order['status'] ?? '')): ?>
+                    <form action="cancel-order.php" method="POST" class="od-track-actions"
+                          data-confirm="Cancel order #<?php echo $order_id; ?>? The items go back into stock." data-once>
+                        <?php echo csrf_field(); ?>
+                        <input type="hidden" name="order_id" value="<?php echo $order_id; ?>">
+                        <input type="hidden" name="return" value="order-details">
+                        <button type="submit" class="od-cancel-btn"><i class="fas fa-ban"></i> Cancel this order</button>
+                        <span>You can cancel for free until the seller starts processing it.</span>
+                    </form>
+                <?php elseif ($user_role === 'buyer' && ($order['status'] ?? '') === 'completed'): ?>
+                    <p class="od-track-help" style="margin-top: 1rem;"><i class="fas fa-star" style="color:#f59e0b"></i> Delivered. Tell other shoppers what you think: use "Write a review" next to each item below.</p>
+                <?php endif; ?>
+            </section>
 
             <!-- Order Information Grid -->
             <div class="order-info-grid">
@@ -759,8 +798,9 @@ try {
                     </div>
                     <div class="info-detail">
                         <span class="info-label">Status:</span>
-                        <span class="status-badge <?php echo $order['status']; ?>">
-                            <?php echo ucfirst($order['status']); ?>
+                        <!-- ?? '' because orders.status is a nullable column; ucfirst(NULL) prints a "Deprecated" notice -->
+                        <span class="status-badge <?php echo htmlspecialchars($order['status'] ?? ''); ?>">
+                            <?php echo ucfirst($order['status'] ?? ''); ?>
                         </span>
                     </div>
                     <div class="info-detail">
@@ -769,17 +809,43 @@ try {
                     </div>
                 </div>
 
-                <!-- Customer Information -->
+                <!-- Customer & Delivery Information -->
+                <?php
+                    $od_ship_name = trim((string) ($order['shipping_name'] ?? $order['buyer_full_name'] ?? $order['buyer_name'] ?? ''));
+                    $od_ship_phone = trim((string) ($order['shipping_phone'] ?? $order['profile_phone'] ?? ''));
+                    $od_ship_addr = trim((string) ($order['shipping_address'] ?? $order['profile_address'] ?? ''));
+                    $od_notes = trim((string) ($order['delivery_notes'] ?? ''));
+                ?>
                 <div class="info-card">
-                    <h3 class="customer-info">Customer Information</h3>
+                    <h3 class="customer-info">Customer &amp; Delivery Address</h3>
                     <div class="info-detail">
-                        <span class="info-label">Name:</span>
-                        <span class="info-value"><?php echo htmlspecialchars($order['buyer_name']); ?></span>
+                        <span class="info-label">Recipient:</span>
+                        <span class="info-value"><?php echo htmlspecialchars($od_ship_name); ?></span>
                     </div>
                     <div class="info-detail">
                         <span class="info-label">Email:</span>
-                        <span class="info-value"><?php echo htmlspecialchars($order['buyer_email']); ?></span>
+                        <span class="info-value"><?php echo htmlspecialchars($order['buyer_email'] ?? ''); ?></span>
                     </div>
+                    <div class="info-detail">
+                        <span class="info-label">Phone:</span>
+                        <span class="info-value"><?php echo $od_ship_phone !== '' ? htmlspecialchars($od_ship_phone) : '<span style="color:#b45309;">Not provided</span>'; ?></span>
+                    </div>
+                    <div class="info-detail" style="align-items: flex-start;">
+                        <span class="info-label">Deliver To:</span>
+                        <span class="info-value" style="text-align: right; max-width: 65%; line-height: 1.4;">
+                            <?php if ($od_ship_addr !== ''): ?>
+                                <?php echo nl2br(htmlspecialchars($od_ship_addr)); ?>
+                            <?php else: ?>
+                                <span style="color: #b45309;">No address on file</span>
+                            <?php endif; ?>
+                        </span>
+                    </div>
+                    <?php if ($od_notes !== ''): ?>
+                        <div class="info-detail">
+                            <span class="info-label">Instructions:</span>
+                            <span class="info-value"><?php echo htmlspecialchars($od_notes); ?></span>
+                        </div>
+                    <?php endif; ?>
                     <?php if ($user_role === 'supplier'): ?>
                         <div class="info-detail">
                             <span class="info-label">Note:</span>
@@ -827,9 +893,24 @@ try {
                                                 <div class="product-placeholder">📦</div>
                                             <?php endif; ?>
                                             <span class="product-name"><?php echo htmlspecialchars($item['name']); ?></span>
+                                            <?php if ($user_role === 'buyer' && ($order['status'] ?? '') === 'completed'): ?>
+                                                <a class="od-review" href="product.php?id=<?php echo (int) $item['product_id']; ?>#review-form"><i class="fas fa-star"></i> Write a review</a>
+                                            <?php endif; ?>
                                         </div>
                                     </td>
-                                    <td><?php echo htmlspecialchars($item['supplier_name']); ?></td>
+                                    <td>
+                                        <strong><?php echo htmlspecialchars($item['supplier_store'] ?? $item['supplier_name']); ?></strong>
+                                        <?php if (!empty($item['supplier_address'])): ?>
+                                            <div style="font-size: 0.78rem; color: #64748b; margin-top: 0.2rem;">
+                                                <i class="fas fa-warehouse"></i> <?php echo htmlspecialchars($item['supplier_address']); ?>
+                                            </div>
+                                        <?php endif; ?>
+                                        <?php if (!empty($item['supplier_phone'])): ?>
+                                            <div style="font-size: 0.76rem; color: #64748b;">
+                                                <i class="fas fa-phone"></i> <?php echo htmlspecialchars($item['supplier_phone']); ?>
+                                            </div>
+                                        <?php endif; ?>
+                                    </td>
                                     <td><?php echo $item['quantity']; ?></td>
                                     <td>₹<?php echo number_format($item['price'], 2); ?></td>
                                     <td><strong>₹<?php echo number_format($item_total, 2); ?></strong></td>
@@ -860,6 +941,7 @@ try {
                     <h3>Admin Actions</h3>
                     <div class="actions-row">
                         <form method="POST" action="update-order-status.php" class="status-form">
+                            <?php echo csrf_field(); ?>
                             <input type="hidden" name="order_id" value="<?php echo $order_id; ?>">
                             <label for="status">Update Status:</label>
                             <select name="status" id="status">
@@ -872,12 +954,35 @@ try {
                             <button type="submit" class="btn">Update Status</button>
                         </form>
                         
-                        <a href="admin-delete-order.php?id=<?php echo $order_id; ?>" 
-                           class="btn btn-danger" 
-                           onclick="return confirm('Are you sure you want to delete this order? This action cannot be undone.')">
+                        <a href="delete-order.php?id=<?php echo (int) $order_id; ?>"
+                           class="btn btn-danger">
                             🗑️ Delete Order
                         </a>
+                        <a href="packing-slip.php?order_id=<?php echo $order_id; ?>" class="btn btn-secondary" target="_blank" rel="noopener">
+                            <i class="fas fa-print"></i> Packing slip
+                        </a>
                     </div>
+                </div>
+            <?php elseif ($user_role === 'supplier'):
+                // Seller: the next step for this order (one step at a time) and the packing slip
+                require_once 'includes/seller.php';
+                $seller_mixed = seller_other_items($pdo, $order_id, $user_id) > 0;
+                $seller_buttons = seller_action_buttons($order_id, $order['status'], $seller_mixed, 'order-details.php?id=' . (int) $order_id, 'btn', 'btn btn-danger');
+            ?>
+                <div class="admin-actions seller-actions">
+                    <h3>Seller Actions</h3>
+                    <div class="actions-row">
+                        <?php echo $seller_buttons; ?>
+                        <a href="packing-slip.php?order_id=<?php echo $order_id; ?>" class="btn btn-secondary" target="_blank" rel="noopener">
+                            <i class="fas fa-print"></i> Packing slip
+                        </a>
+                        <a href="supplier-orders.php" class="btn btn-secondary"><i class="fas fa-arrow-left"></i> All my orders</a>
+                    </div>
+                    <?php if ($seller_buttons === '' ): ?>
+                        <p style="margin:.9rem 0 0;color:#64748b;font-size:.9rem">This order is <?php echo htmlspecialchars(strtolower(order_status_info(seller_status($order['status']))['badge']), ENT_QUOTES, 'UTF-8'); ?>, so there is nothing left for you to do.</p>
+                    <?php elseif ($seller_mixed && in_array(seller_status($order['status']), ['pending', 'processing'], true)): ?>
+                        <p style="margin:.9rem 0 0;color:#64748b;font-size:.9rem">This order also has items from other sellers, so only the admin can cancel it.</p>
+                    <?php endif; ?>
                 </div>
             <?php endif; ?>
         </main>

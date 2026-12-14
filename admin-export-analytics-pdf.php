@@ -1,6 +1,8 @@
 <?php
 session_start();
 require_once 'config/database.php';
+// Shared report queries (same numbers as analytics.php)
+require_once 'includes/report-data.php';
 
 // Check if user is logged in and is an admin
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
@@ -11,82 +13,24 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
 $admin_name = $_SESSION['username'];
 
 try {
-    // Monthly Revenue
-    $monthly_revenue = $pdo->query("
-        SELECT 
-            DATE_FORMAT(created_at, '%Y-%m') as month,
-            COUNT(*) as orders,
-            SUM(total_amount) as revenue
-        FROM orders 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
-        AND status = 'completed'
-        GROUP BY DATE_FORMAT(created_at, '%Y-%m')
-        ORDER BY month DESC
-        LIMIT 12
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Revenue = delivered (completed) orders, last 12 calendar months, newest month first
+    $monthly_revenue = array_reverse(report_monthly_revenue($pdo, 12));
 
-    // Top Products by Revenue
-    $top_products = $pdo->query("
-        SELECT 
-            p.name,
-            SUM(oi.quantity * oi.price) as revenue,
-            SUM(oi.quantity) as quantity_sold,
-            COUNT(DISTINCT oi.order_id) as orders_count
-        FROM products p
-        JOIN order_items oi ON p.id = oi.product_id
-        JOIN orders o ON oi.order_id = o.id
-        WHERE o.status = 'completed'
-        AND o.created_at >= DATE_SUB(NOW(), INTERVAL 3 MONTH)
-        GROUP BY p.id
-        ORDER BY revenue DESC
-        LIMIT 15
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Top products by revenue from delivered orders in the last 3 months
+    [$three_months_start, $today] = report_last_months($pdo, 3);
+    $top_products = report_top_products($pdo, $three_months_start, $today, 15, 'revenue');
 
-    // Supplier Performance
-    $supplier_performance = $pdo->query("
-        SELECT 
-            u.username as supplier_name,
-            COUNT(DISTINCT p.id) as products_count,
-            COALESCE(SUM(oi.quantity), 0) as items_sold,
-            COALESCE(SUM(oi.quantity * oi.price), 0) as revenue,
-            COUNT(DISTINCT o.id) as orders_received
-        FROM users u
-        LEFT JOIN products p ON u.id = p.supplier_id
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id AND o.status = 'completed'
-        WHERE u.role = 'supplier'
-        GROUP BY u.id
-        ORDER BY revenue DESC
-        LIMIT 10
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Supplier revenue of all time (each supplier's own items in delivered orders)
+    $supplier_performance = report_top_suppliers($pdo, null, null, 10);
 
-    // Order Analytics by Status
-    $order_analytics = $pdo->query("
-        SELECT 
-            status,
-            COUNT(*) as count,
-            AVG(total_amount) as avg_amount,
-            SUM(total_amount) as total_revenue
-        FROM orders 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 3 MONTH)
-        GROUP BY status
-        ORDER BY count DESC
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Orders per status in the last 3 months (only the completed row is revenue)
+    $order_analytics = report_status_breakdown($pdo, $three_months_start, $today);
 
-    // Overall Statistics
-    $overall_stats = $pdo->query("
-        SELECT 
-            (SELECT COUNT(*) FROM users WHERE role = 'buyer') as total_buyers,
-            (SELECT COUNT(*) FROM users WHERE role = 'supplier') as total_suppliers,
-            (SELECT COUNT(*) FROM products WHERE is_deleted = 0) as total_products,
-            (SELECT COUNT(*) FROM orders) as total_orders,
-            (SELECT SUM(total_amount) FROM orders WHERE status = 'completed') as total_revenue,
-            (SELECT COUNT(*) FROM orders WHERE status = 'pending') as pending_orders,
-            (SELECT COUNT(*) FROM orders WHERE status = 'completed') as completed_orders
-    ")->fetch(PDO::FETCH_ASSOC);
+    // Store-wide totals of all time (avg_order_value = average delivered order)
+    $overall_stats = report_overall($pdo);
 
 } catch (PDOException $e) {
-    die('Error: ' . $e->getMessage());
+    die('Error: ' . htmlspecialchars($e->getMessage()));
 }
 
 // Generate HTML for PDF
@@ -195,6 +139,8 @@ ob_start();
         .status-completed { background: #d1fae5; color: #065f46; }
         .status-pending { background: #fef3c7; color: #92400e; }
         .status-processing { background: #dbeafe; color: #1e40af; }
+        /* shipped was missing, so shipped orders had an unstyled badge */
+        .status-shipped { background: #ede9fe; color: #5b21b6; }
         .status-cancelled { background: #fee2e2; color: #991b1b; }
     </style>
 </head>
@@ -226,7 +172,11 @@ ob_start();
             </div>
             <div class="summary-item">
                 <h3>₹<?php echo number_format($overall_stats['total_revenue'], 2); ?></h3>
-                <p>Total Revenue</p>
+                <p>Total Revenue (delivered orders)</p>
+            </div>
+            <div class="summary-item">
+                <h3>₹<?php echo number_format($overall_stats['sales_booked'], 2); ?></h3>
+                <p>Sales Booked (all except cancelled)</p>
             </div>
             <div class="summary-item">
                 <h3><?php echo number_format($overall_stats['completed_orders']); ?></h3>
@@ -236,9 +186,19 @@ ob_start();
                 <h3><?php echo number_format($overall_stats['pending_orders']); ?></h3>
                 <p>Pending Orders</p>
             </div>
+            <!-- Processing and shipped orders were not shown before -->
             <div class="summary-item">
-                <h3>₹<?php echo $overall_stats['total_orders'] > 0 ? number_format($overall_stats['total_revenue'] / $overall_stats['total_orders'], 2) : '0.00'; ?></h3>
-                <p>Avg Order Value</p>
+                <h3><?php echo number_format($overall_stats['processing_orders']); ?></h3>
+                <p>Processing Orders</p>
+            </div>
+            <div class="summary-item">
+                <h3><?php echo number_format($overall_stats['shipped_orders']); ?></h3>
+                <p>Shipped Orders</p>
+            </div>
+            <!-- Revenue divided by delivered orders (it used to be divided by all orders, cancelled included) -->
+            <div class="summary-item">
+                <h3>₹<?php echo number_format($overall_stats['avg_order_value'], 2); ?></h3>
+                <p>Avg Order Value (delivered)</p>
             </div>
         </div>
     </div>
@@ -250,7 +210,8 @@ ob_start();
                 <th>Status</th>
                 <th>Count</th>
                 <th>Average Amount</th>
-                <th>Total Revenue</th>
+                <!-- Order value per status; only the Completed row is revenue -->
+                <th>Total Value</th>
                 <th>Percentage</th>
             </tr>
         </thead>
@@ -259,11 +220,13 @@ ob_start();
             $total_status_orders = array_sum(array_column($order_analytics, 'count'));
             foreach ($order_analytics as $order): 
                 $percentage = $total_status_orders > 0 ? ($order['count'] / $total_status_orders) * 100 : 0;
+                // status column can be NULL; ?? '' avoids PHP 8.1 "Deprecated" warnings
+                $status_name = strtolower($order['status'] ?? '');
             ?>
                 <tr>
                     <td>
-                        <span class="status-badge status-<?php echo strtolower($order['status']); ?>">
-                            <?php echo ucfirst($order['status']); ?>
+                        <span class="status-badge status-<?php echo $status_name; ?>">
+                            <?php echo $status_name !== '' ? ucfirst($status_name) : 'Unknown'; ?>
                         </span>
                     </td>
                     <td><strong><?php echo number_format($order['count']); ?></strong></td>
@@ -301,7 +264,7 @@ ob_start();
 
     <div class="page-break"></div>
 
-    <h2 class="section-title">👥 Supplier Performance</h2>
+    <h2 class="section-title">👥 Supplier Performance (All Time, delivered orders)</h2>
     <table>
         <thead>
             <tr>

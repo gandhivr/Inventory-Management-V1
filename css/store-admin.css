@@ -1,0 +1,90 @@
+/* =====================================================================
+   Admin pages (admin-dashboard.php, admin-sellers.php, admin-activity.php)
+   Builds on store.css, store-buyer.css and store-seller.css (tables, pills, chart, cards).
+   ===================================================================== */
+
+.ad-warn { color: #b45309; font-weight: 600; }
+.ad-count { margin: 0 0 .6rem; font-size: .85rem; }
+
+/* Round letter avatar for a store */
+.ad-avatar {
+    flex: 0 0 auto; width: 46px; height: 46px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: #eef2ff; color: #3730a3; font-weight: 800; font-size: 1.1rem;
+}
+.ad-avatar.sm { width: 36px; height: 36px; font-size: .9rem; }
+
+/* ---------- Seller approval list ---------- */
+.ad-list { display: grid; gap: .85rem; }
+.ad-seller { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, auto); gap: 1.25rem; align-items: start; margin: 0; }
+.ad-seller-main { display: flex; gap: .9rem; min-width: 0; }
+.ad-seller-info { min-width: 0; }
+.ad-seller-info h2 { margin: 0 0 .25rem; font-size: 1.05rem; }
+.ad-seller-info p { margin: 0 0 .3rem; font-size: .84rem; overflow-wrap: anywhere; }
+.ad-seller-info .fas { width: 1em; text-align: center; opacity: .75; }
+.ad-facts { display: flex; flex-wrap: wrap; gap: .35rem .9rem; color: var(--st-text-2, #334155); }
+.ad-seller-side { display: flex; flex-direction: column; align-items: flex-end; gap: .55rem; text-align: right; }
+.ad-review { margin: 0; font-size: .8rem; max-width: 320px; }
+.ad-review q { font-style: italic; }
+.ad-actions { display: flex; gap: .45rem; flex-wrap: wrap; justify-content: flex-end; }
+.ad-actions form { margin: 0; }
+
+.ad-reject { width: 100%; max-width: 320px; }
+.ad-reject summary { list-style: none; cursor: pointer; margin-left: auto; width: fit-content; }
+.ad-reject summary::-webkit-details-marker { display: none; }
+.ad-reject[open] summary { margin-bottom: .5rem; }
+.ad-reject form { display: grid; gap: .4rem; text-align: left; background: #fff7f7; border: 1px solid #fecaca; border-radius: 10px; padding: .7rem; }
+.ad-reject label { font-size: .78rem; font-weight: 700; color: #991b1b; }
+.ad-reject button { justify-self: end; }
+
+/* ---------- Activity log ---------- */
+.ad-filter .st-select { width: auto; }
+.ad-filter .st-input { min-width: 200px; }
+.ad-log { list-style: none; margin: 0; padding: 0; }
+.ad-log-row { display: flex; gap: .85rem; padding: .85rem 1.1rem; border-bottom: 1px solid var(--st-border, #e5e9f0); }
+.ad-log-row:last-child { border-bottom: 0; }
+.ad-log-icon {
+    flex: 0 0 auto; width: 34px; height: 34px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: #eff6ff; color: #1d4ed8; font-size: .85rem;
+}
+.ad-log-row.is-warn .ad-log-icon { background: #fef2f2; color: #b91c1c; }
+.ad-log-body { min-width: 0; }
+.ad-log-body p { margin: 0; }
+.ad-log-what { font-size: .92rem; }
+.ad-log-what a { font-weight: 600; }
+.ad-log-details { font-size: .86rem; color: var(--st-text-2, #334155); margin-top: .15rem !important; overflow-wrap: anywhere; }
+.ad-log-meta { font-size: .78rem; margin-top: .25rem !important; }
+
+/* ---------- Dashboard ---------- */
+.ad-row-side { flex-direction: column; align-items: flex-end; gap: 0; text-align: right; }
+.ad-attention { list-style: none; margin: .25rem 0 0; padding: 0; display: grid; gap: .4rem; }
+.ad-attention a {
+    display: flex; align-items: center; gap: .7rem; padding: .6rem .75rem; border-radius: 10px;
+    border: 1px solid var(--st-border, #e5e9f0); color: var(--st-muted, #64748b); text-decoration: none; font-size: .88rem;
+    transition: border-color .2s ease, background-color .2s ease;
+}
+.ad-attention a:hover { border-color: #cbd5e1; background: #f8fafc; }
+.ad-attention .fas { width: 1.1em; text-align: center; }
+.ad-attention li.is-on a { color: var(--st-text, #0f172a); border-color: #fde68a; background: #fffbeb; }
+.ad-attention li.is-on .fas { color: #d97706; }
+.ad-mini-log { list-style: none; margin: 0; padding: 0; }
+.ad-mini-log li { display: flex; gap: .7rem; padding: .55rem 0; border-bottom: 1px solid var(--st-border, #e5e9f0); }
+.ad-mini-log li:last-child { border-bottom: 0; }
+.ad-mini-log li > .fas { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: #eff6ff; color: #1d4ed8; font-size: .75rem; margin-top: .1rem; }
+.ad-mini-log li.is-warn > .fas { background: #fef2f2; color: #b91c1c; }
+.ad-mini-log strong { display: block; font-size: .86rem; }
+.ad-mini-log span { display: block; font-size: .82rem; color: var(--st-text-2, #334155); overflow-wrap: anywhere; }
+.ad-mini-log small { display: block; font-size: .75rem; }
+
+/* Hidden-product note shown to sellers and in the admin product list */
+.ad-hidden-note { display: block; margin-top: .25rem; font-size: .78rem; color: #b91c1c; }
+
+@media (max-width: 760px) {
+    .ad-seller { grid-template-columns: minmax(0, 1fr); gap: .85rem; }
+    .ad-seller-side { align-items: flex-start; text-align: left; }
+    .ad-actions { justify-content: flex-start; }
+    .ad-reject summary { margin-left: 0; }
+    .ad-filter .st-input { min-width: 0; flex: 1; }
+    .ad-log-row { padding: .75rem .85rem; }
+}

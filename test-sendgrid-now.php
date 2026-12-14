@@ -4,6 +4,10 @@
  * Tests if SendGrid API is working correctly
  */
 
+// Developer page: opening it sends a real email, so only logged-in admins may open it
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 require_once 'config/email-sendgrid.php';
 
 echo "<h2>Testing SendGrid Email...</h2>";

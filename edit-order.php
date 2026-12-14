@@ -1,6 +1,10 @@
 <?php
 session_start();
 require_once 'config/database.php';
+require_once 'includes/address-helpers.php';
+require_once 'includes/orders.php'; // shared status + stock rules
+require_once 'includes/activity.php'; // activity_log()
+ensureOrderShippingColumns($pdo);
 
 // Check if user is logged in and is an admin
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
@@ -15,52 +19,112 @@ if ($order_id <= 0) {
     exit();
 }
 
-// Handle form submission
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+// Only these five values exist in the orders.status ENUM column.
+// Any other value would be saved as an empty status (non-strict MySQL) or cause a database error (strict MySQL)
+$allowed_statuses = ['pending', 'processing', 'shipped', 'completed', 'cancelled'];
+
+// Reject an unknown status before touching the database (strict in_array = exact text match only)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array($_POST['status'] ?? '', $allowed_statuses, true)) {
+    $error_message = "Invalid order status. Please choose Pending, Processing, Shipped, Completed or Cancelled.";
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Handle form submission (the status was checked above)
     try {
         $pdo->beginTransaction();
-        
-        // Update order status and total amount
+
+        // Lock the order so nobody else changes it (or its stock) while we save
+        $stmt = $pdo->prepare('SELECT status FROM orders WHERE id = ? FOR UPDATE');
+        $stmt->execute([$order_id]);
+        $old_status = (string) $stmt->fetchColumn();
+        // A cancelled order's items are already back in stock, so quantity edits don't touch stock
+        $order_holds_stock = ($old_status !== 'cancelled');
+
         $status = $_POST['status'];
         $total_amount = floatval($_POST['total_amount']);
-        
-        $stmt = $pdo->prepare("UPDATE orders SET status = ?, total_amount = ? WHERE id = ?");
-        $stmt->execute([$status, $total_amount, $order_id]);
-        
-        // Update order items
+        $shipping_name = trim($_POST['shipping_name'] ?? '');
+        $shipping_phone = trim($_POST['shipping_phone'] ?? '');
+        $shipping_address = trim($_POST['shipping_address'] ?? '');
+        $delivery_notes = trim($_POST['delivery_notes'] ?? '');
+
+        // Update order items. Stock follows the change: more items are taken out of stock
+        // (refused if there isn't enough), fewer / removed items go back into stock.
         if (isset($_POST['items']) && is_array($_POST['items'])) {
+            $find = $pdo->prepare('SELECT oi.quantity, oi.product_id, p.name FROM order_items oi JOIN products p ON p.id = oi.product_id WHERE oi.id = ? AND oi.order_id = ?');
+            $take = $pdo->prepare('UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND stock_quantity >= ?');
+            $give = $pdo->prepare('UPDATE products SET stock_quantity = COALESCE(stock_quantity, 0) + ? WHERE id = ?');
             foreach ($_POST['items'] as $item_id => $item_data) {
-                $quantity = intval($item_data['quantity']);
-                $price = floatval($item_data['price']);
-                
-                if ($quantity > 0) {
+                if (!is_array($item_data)) {
+                    continue;
+                }
+                $quantity = intval($item_data['quantity'] ?? 0);
+                $price = floatval($item_data['price'] ?? 0);
+
+                $find->execute([(int) $item_id, $order_id]);
+                $current = $find->fetch(PDO::FETCH_ASSOC);
+                if (!$current) {
+                    continue; // not an item of this order
+                }
+                $new_qty = max(0, $quantity);
+                $delta = $new_qty - (int) $current['quantity'];
+                if ($order_holds_stock && $delta > 0) {
+                    $take->execute([$delta, $current['product_id'], $delta]);
+                    if ($take->rowCount() !== 1) {
+                        throw new RuntimeException('Not enough stock to add ' . $delta . ' more of ' . $current['name'] . '.');
+                    }
+                } elseif ($order_holds_stock && $delta < 0) {
+                    $give->execute([-$delta, $current['product_id']]);
+                }
+
+                if ($new_qty > 0) {
                     $stmt = $pdo->prepare("UPDATE order_items SET quantity = ?, price = ? WHERE id = ? AND order_id = ?");
-                    $stmt->execute([$quantity, $price, $item_id, $order_id]);
+                    $stmt->execute([$new_qty, $price, (int) $item_id, $order_id]);
                 } else {
                     // Remove item if quantity is 0
                     $stmt = $pdo->prepare("DELETE FROM order_items WHERE id = ? AND order_id = ?");
-                    $stmt->execute([$item_id, $order_id]);
+                    $stmt->execute([(int) $item_id, $order_id]);
                 }
             }
         }
-        
+
+        $stmt = $pdo->prepare("UPDATE orders SET total_amount = ?, shipping_name = ?, shipping_phone = ?, shipping_address = ?, delivery_notes = ? WHERE id = ?");
+        $stmt->execute([$total_amount, $shipping_name, $shipping_phone, $shipping_address, $delivery_notes, $order_id]);
+
+        // Status last, through the shared rules (cancel = items back into stock, re-open = taken out again)
+        [$status_ok, $status_message] = order_change_status($pdo, $order_id, $status, (int) $_SESSION['user_id'], 'Edited by admin');
+        if (!$status_ok) {
+            throw new RuntimeException($status_message);
+        }
+
+        activity_log($pdo, 'order.edit', 'order', $order_id,
+            'Total ₹' . number_format((float) $total_amount, 2) . ' · status ' . order_status_info($status)['badge']);
         $pdo->commit();
         $_SESSION['success_message'] = "Order updated successfully!";
-        header('Location: order-details.php?id=' . $order_id);
+        // order-details.php shows ?success=... messages, so the admin sees that the save worked
+        header('Location: order-details.php?id=' . $order_id . '&success=' . urlencode('Order updated successfully!'));
         exit();
-        
+
+    } catch (RuntimeException $e) {
+        // A rule said no (for example not enough stock): nothing was saved
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        $error_message = $e->getMessage() . ' Nothing was changed.';
     } catch (PDOException $e) {
-        $pdo->rollBack();
-        $error_message = "Error updating order: " . $e->getMessage();
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        error_log('edit-order: ' . $e->getMessage());
+        $error_message = "The order could not be saved. Nothing was changed.";
     }
 }
 
 // Get order details
 try {
     $stmt = $pdo->prepare("
-        SELECT o.*, u.username as buyer_name, u.email as buyer_email 
+        SELECT o.*, u.username as buyer_name, u.name as buyer_full_name, u.email as buyer_email,
+               bp.address as profile_address, bp.phone as profile_phone
         FROM orders o 
         JOIN users u ON o.user_id = u.id 
+        LEFT JOIN buyer_profile bp ON u.id = bp.user_id
         WHERE o.id = ?
     ");
     $stmt->execute([$order_id]);
@@ -94,499 +158,186 @@ try {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Edit Order #<?php echo $order_id; ?> - Inventory Management</title>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="css/ecommerce-theme.css?v=1">
     <style>
-        /* Modern Dark Theme for Edit Order */
-        @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800;900&display=swap');
-
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-
         body {
-            font-family: 'Poppins', sans-serif;
-            background: linear-gradient(135deg, #0f0f23 0%, #1a1a2e 50%, #16213e 100%);
-            background-attachment: fixed;
+            background: var(--ec-bg, #f8fafc);
+            color: var(--ec-text, #0f172a);
+            font-family: var(--ec-font, 'Inter', sans-serif);
+            margin: 0;
             min-height: 100vh;
-            color: #e2e8f0;
-            overflow-x: hidden;
         }
-
         .container {
-            max-width: 1200px;
+            max-width: 1080px;
             margin: 0 auto;
-            padding: 30px 20px;
+            padding: 1.5rem 1.25rem 3rem;
         }
-
-        /* Header */
         .header {
-            background: rgba(15, 23, 42, 0.8);
-            backdrop-filter: blur(25px);
-            border-radius: 24px;
-            padding: 30px 40px;
-            margin-bottom: 40px;
-            border: 1px solid rgba(100, 116, 139, 0.2);
-            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.4);
-            position: relative;
-            overflow: hidden;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            padding: 1.25rem 1.75rem;
+            margin-bottom: 1.5rem;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
         }
-
-        .header::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            height: 2px;
-            background: linear-gradient(90deg, #00d4ff, #ff00d4, #00ff88);
-            background-size: 200% 100%;
-            animation: gradientShift 3s ease-in-out infinite;
-        }
-
         .header-content {
             display: flex;
+            align-items: center;
             justify-content: space-between;
-            align-items: center;
+            flex-wrap: wrap;
+            gap: 1rem;
         }
-
-        .header h1 {
-            font-size: 2.5rem;
-            font-weight: 900;
-            background: linear-gradient(135deg, #00d4ff, #ff00d4);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-            display: flex;
-            align-items: center;
-            gap: 15px;
-        }
-
+        .header h1 { margin: 0; font-size: 1.45rem; font-weight: 700; color: #0f172a; }
         .back-btn {
-            background: linear-gradient(135deg, #64748b, #475569);
-            color: #f1f5f9;
-            padding: 12px 24px;
-            border-radius: 12px;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.45rem;
+            padding: 0.55rem 1rem;
+            background: #f1f5f9;
+            color: #334155;
+            border: 1px solid #cbd5e1;
+            border-radius: 10px;
             text-decoration: none;
             font-weight: 600;
-            transition: all 0.3s ease;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            box-shadow: 0 4px 15px rgba(100, 116, 139, 0.3);
+            font-size: 0.88rem;
         }
-
-        .back-btn:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 8px 25px rgba(100, 116, 139, 0.5);
-            color: #f1f5f9;
-            text-decoration: none;
-        }
-
-        /* Form Container */
+        .back-btn:hover { background: #e2e8f0; }
         .form-container {
-            background: rgba(30, 41, 59, 0.8);
-            border-radius: 25px;
-            padding: 40px;
-            box-shadow: 0 15px 40px rgba(0, 0, 0, 0.3);
-            border: 1px solid rgba(100, 116, 139, 0.2);
-            backdrop-filter: blur(15px);
-            position: relative;
-            overflow: hidden;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            padding: 1.75rem;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
         }
-
-        .form-container::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            height: 4px;
-            background: linear-gradient(90deg, #00d4ff, #0ea5e9);
-        }
-
-        /* Order Info Section */
         .order-info {
             display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 30px;
-            margin-bottom: 40px;
+            grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+            gap: 1rem;
+            margin-bottom: 1.5rem;
         }
-
         .info-card {
-            background: rgba(15, 23, 42, 0.6);
-            padding: 25px;
-            border-radius: 20px;
-            border: 1px solid rgba(100, 116, 139, 0.3);
-            backdrop-filter: blur(10px);
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            padding: 1.1rem 1.25rem;
         }
-
-        .info-card h3 {
-            color: #f1f5f9;
-            font-size: 1.3rem;
-            font-weight: 700;
-            margin-bottom: 20px;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
+        .info-card h3 { margin: 0 0 0.8rem; font-size: 1rem; font-weight: 700; color: #0f172a; }
         .info-row {
             display: flex;
             justify-content: space-between;
-            align-items: center;
-            padding: 12px 0;
-            border-bottom: 1px solid rgba(100, 116, 139, 0.2);
-        }
-
-        .info-row:last-child {
-            border-bottom: none;
-        }
-
-        .info-label {
-            color: #cbd5e1;
-            font-weight: 600;
-        }
-
-        .info-value {
-            color: #f1f5f9;
-            font-weight: 500;
-        }
-
-        /* Form Groups */
-        .form-group {
-            margin-bottom: 30px;
-        }
-
-        .form-group label {
-            display: block;
-            color: #f1f5f9;
-            font-weight: 600;
-            margin-bottom: 10px;
-            font-size: 1rem;
-        }
-
-        .form-control {
-            width: 100%;
-            padding: 15px 20px;
-            background: rgba(15, 23, 42, 0.8);
-            border: 2px solid rgba(100, 116, 139, 0.3);
-            border-radius: 12px;
-            color: #f1f5f9;
-            font-size: 1rem;
-            transition: all 0.3s ease;
-            backdrop-filter: blur(10px);
-        }
-
-        .form-control:focus {
-            outline: none;
-            border-color: #00d4ff;
-            box-shadow: 0 0 20px rgba(0, 212, 255, 0.3);
-        }
-
-        .form-control option {
-            background: #1e293b;
-            color: #f1f5f9;
-        }
-
-        /* Items Table */
-        .items-section {
-            margin-bottom: 40px;
-        }
-
-        .items-section h3 {
-            color: #f1f5f9;
-            font-size: 1.5rem;
-            font-weight: 700;
-            margin-bottom: 25px;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .items-table {
-            width: 100%;
-            border-collapse: collapse;
-            background: rgba(15, 23, 42, 0.6);
-            border-radius: 15px;
-            overflow: hidden;
-            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
-        }
-
-        .items-table th {
-            background: rgba(0, 212, 255, 0.1);
-            color: #f1f5f9;
-            padding: 20px 15px;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
+            padding: 0.4rem 0;
+            border-bottom: 1px solid #e2e8f0;
             font-size: 0.9rem;
         }
-
+        .info-row:last-child { border-bottom: none; }
+        .info-label { color: #64748b; font-weight: 600; }
+        .info-value { color: #0f172a; font-weight: 600; }
+        .status-badge {
+            padding: 0.2rem 0.65rem;
+            border-radius: 999px;
+            font-size: 0.78rem;
+            font-weight: 700;
+        }
+        .status-pending { background: #fef3c7; color: #92400e; }
+        .status-processing { background: #e0f2fe; color: #075985; }
+        .status-shipped { background: #ede9fe; color: #5b21b6; }
+        .status-completed { background: #d1fae5; color: #065f46; }
+        .status-cancelled { background: #fee2e2; color: #991b1b; }
+        .form-group { margin-bottom: 1.15rem; }
+        .form-group label {
+            display: block;
+            margin-bottom: 0.4rem;
+            font-weight: 600;
+            font-size: 0.9rem;
+            color: #0f172a;
+        }
+        .form-control, .table-input {
+            width: 100%;
+            padding: 0.65rem 0.85rem;
+            border: 1px solid #cbd5e1;
+            border-radius: 10px;
+            background: #ffffff;
+            color: #0f172a;
+            font-size: 0.95rem;
+            box-sizing: border-box;
+        }
+        .table-input { width: 96px; padding: 0.45rem 0.6rem; }
+        .form-control:focus, .table-input:focus {
+            outline: none;
+            border-color: #2563eb;
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+        }
+        .items-section { margin-top: 1.5rem; }
+        .items-section h3 { font-size: 1.1rem; font-weight: 700; color: #0f172a; margin-bottom: 0.85rem; }
+        .items-table { width: 100%; border-collapse: collapse; }
+        .items-table th {
+            background: #f8fafc;
+            color: #475569;
+            font-size: 0.8rem;
+            text-transform: uppercase;
+            padding: 0.75rem 0.85rem;
+            text-align: left;
+            border-bottom: 1px solid #e2e8f0;
+        }
         .items-table td {
-            padding: 20px 15px;
-            border-bottom: 1px solid rgba(100, 116, 139, 0.2);
-            color: #cbd5e1;
+            padding: 0.8rem 0.85rem;
+            border-bottom: 1px solid #f1f5f9;
+            vertical-align: middle;
         }
-
-        .items-table tbody tr:hover {
-            background: rgba(0, 212, 255, 0.05);
-        }
-
-        .items-table tbody tr:last-child td {
-            border-bottom: none;
-        }
-
-        /* Product Display */
-        .product-display {
-            display: flex;
-            align-items: center;
-            gap: 15px;
-        }
-
-        .product-image {
-            width: 50px;
-            height: 50px;
+        .product-display { display: flex; align-items: center; gap: 0.75rem; }
+        .product-image, .product-placeholder {
+            width: 44px;
+            height: 44px;
+            border-radius: 8px;
             object-fit: cover;
-            border-radius: 10px;
-            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.3);
+            border: 1px solid #e2e8f0;
+            flex-shrink: 0;
         }
-
         .product-placeholder {
-            width: 50px;
-            height: 50px;
-            background: rgba(100, 116, 139, 0.3);
-            border-radius: 10px;
             display: flex;
             align-items: center;
             justify-content: center;
-            font-size: 1.5rem;
+            background: #f1f5f9;
+            color: #94a3b8;
         }
-
-        .product-name {
-            font-weight: 600;
-            color: #f1f5f9;
+        .product-name { font-weight: 600; color: #0f172a; }
+        .subtotal { color: #059669; }
+        .alert-error {
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            color: #991b1b;
+            padding: 0.9rem 1.1rem;
+            border-radius: 10px;
+            margin-bottom: 1.25rem;
         }
-
-        /* Input Controls in Table */
-        .table-input {
-            width: 80px;
-            padding: 8px 12px;
-            background: rgba(15, 23, 42, 0.8);
-            border: 1px solid rgba(100, 116, 139, 0.3);
-            border-radius: 8px;
-            color: #f1f5f9;
-            text-align: center;
-            font-weight: 600;
-        }
-
-        .table-input:focus {
-            outline: none;
-            border-color: #00d4ff;
-            box-shadow: 0 0 10px rgba(0, 212, 255, 0.3);
-        }
-
-        /* Status Badge */
-        .status-badge {
-            padding: 8px 16px;
-            border-radius: 20px;
-            font-size: 0.8rem;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-        }
-
-        .status-pending {
-            background: rgba(245, 158, 11, 0.2);
-            color: #fbbf24;
-            border: 1px solid #f59e0b;
-        }
-
-        .status-completed {
-            background: rgba(16, 185, 129, 0.2);
-            color: #34d399;
-            border: 1px solid #10b981;
-        }
-
-        .status-cancelled {
-            background: rgba(239, 68, 68, 0.2);
-            color: #f87171;
-            border: 1px solid #ef4444;
-        }
-
-        .status-processing {
-            background: rgba(59, 130, 246, 0.2);
-            color: #60a5fa;
-            border: 1px solid #3b82f6;
-        }
-
-        /* Action Buttons */
         .form-actions {
             display: flex;
-            gap: 20px;
             justify-content: flex-end;
-            margin-top: 40px;
+            gap: 0.75rem;
+            margin-top: 1.5rem;
+            padding-top: 1.25rem;
+            border-top: 1px solid #e2e8f0;
         }
-
         .btn {
-            padding: 15px 30px;
-            border-radius: 12px;
-            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.45rem;
+            padding: 0.65rem 1.25rem;
+            border-radius: 10px;
             font-weight: 600;
-            font-size: 1rem;
-            transition: all 0.3s ease;
-            border: none;
+            font-size: 0.92rem;
+            text-decoration: none;
+            border: 1px solid transparent;
             cursor: pointer;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.3);
         }
-
-        .btn-primary {
-            background: linear-gradient(135deg, #00d4ff, #0ea5e9);
-            color: #0f172a;
-        }
-
-        .btn-primary:hover {
-            transform: translateY(-3px);
-            box-shadow: 0 8px 25px rgba(0, 212, 255, 0.5);
-            color: #0f172a;
-            text-decoration: none;
-        }
-
-        .btn-secondary {
-            background: linear-gradient(135deg, #64748b, #475569);
-            color: #f1f5f9;
-        }
-
-        .btn-secondary:hover {
-            transform: translateY(-3px);
-            box-shadow: 0 8px 25px rgba(100, 116, 139, 0.5);
-            color: #f1f5f9;
-            text-decoration: none;
-        }
-
-        /* Alert Messages */
-        .alert {
-            padding: 15px 20px;
-            border-radius: 12px;
-            margin-bottom: 30px;
-            font-weight: 600;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .alert-success {
-            background: rgba(16, 185, 129, 0.2);
-            color: #34d399;
-            border: 1px solid #10b981;
-        }
-
-        .alert-error {
-            background: rgba(239, 68, 68, 0.2);
-            color: #f87171;
-            border: 1px solid #ef4444;
-        }
-
-        /* Animations */
-        @keyframes gradientShift {
-            0% { background-position: 0% 50%; }
-            50% { background-position: 100% 50%; }
-            100% { background-position: 0% 50%; }
-        }
-
-        @keyframes fadeInUp {
-            from {
-                opacity: 0;
-                transform: translateY(30px);
-            }
-            to {
-                opacity: 1;
-                transform: translateY(0);
-            }
-        }
-
-        .fade-in-up {
-            animation: fadeInUp 0.6s ease-out;
-        }
-
-        /* Responsive Design */
-        @media (max-width: 768px) {
-            .container {
-                padding: 20px 15px;
-            }
-            
-            .header {
-                padding: 25px 20px;
-            }
-            
-            .header-content {
-                flex-direction: column;
-                gap: 20px;
-                text-align: center;
-            }
-            
-            .header h1 {
-                font-size: 2rem;
-            }
-            
-            .order-info {
-                grid-template-columns: 1fr;
-                gap: 20px;
-            }
-            
-            .form-container {
-                padding: 25px 20px;
-            }
-            
-            .items-table {
-                font-size: 0.9rem;
-            }
-            
-            .items-table th,
-            .items-table td {
-                padding: 15px 10px;
-            }
-            
-            .product-display {
-                flex-direction: column;
-                text-align: center;
-                gap: 10px;
-            }
-            
-            .form-actions {
-                flex-direction: column;
-            }
-            
-            .btn {
-                width: 100%;
-                justify-content: center;
-            }
-        }
-
-        /* Scrollbar Styling */
-        ::-webkit-scrollbar {
-            width: 8px;
-        }
-
-        ::-webkit-scrollbar-track {
-            background: rgba(30, 41, 59, 0.5);
-            border-radius: 4px;
-        }
-
-        ::-webkit-scrollbar-thumb {
-            background: linear-gradient(135deg, #00d4ff, #0ea5e9);
-            border-radius: 4px;
-        }
-
-        ::-webkit-scrollbar-thumb:hover {
-            background: linear-gradient(135deg, #0ea5e9, #0284c7);
-        }
+        .btn-primary { background: #2563eb; color: #ffffff; }
+        .btn-primary:hover { background: #1d4ed8; }
+        .btn-secondary { background: #f1f5f9; color: #334155; border-color: #cbd5e1; }
+        .btn-secondary:hover { background: #e2e8f0; }
     </style>
 </head>
 <body>
+    <?php include 'includes/navbar.php'; ?>
     <div class="container">
         <!-- Header -->
         <div class="header fade-in-up">
@@ -622,8 +373,9 @@ try {
                         </div>
                         <div class="info-row">
                             <span class="info-label">Current Status:</span>
-                            <span class="status-badge status-<?php echo $order['status']; ?>">
-                                <?php echo ucfirst($order['status']); ?>
+                            <!-- ?? '' because orders.status is a nullable column; ucfirst(NULL) prints a "Deprecated" notice -->
+                            <span class="status-badge status-<?php echo htmlspecialchars($order['status'] ?? ''); ?>">
+                                <?php echo ucfirst($order['status'] ?? ''); ?>
                             </span>
                         </div>
                     </div>
@@ -636,7 +388,8 @@ try {
                         </div>
                         <div class="info-row">
                             <span class="info-label">Email:</span>
-                            <span class="info-value"><?php echo htmlspecialchars($order['buyer_email']); ?></span>
+                            <!-- users.email can be NULL; ?? '' avoids a "Deprecated" notice from htmlspecialchars(NULL) -->
+                            <span class="info-value"><?php echo htmlspecialchars($order['buyer_email'] ?? ''); ?></span>
                         </div>
                         <div class="info-row">
                             <span class="info-label">User ID:</span>
@@ -661,6 +414,35 @@ try {
                     <label for="total_amount"><i class="fas fa-dollar-sign"></i> Total Amount</label>
                     <input type="number" name="total_amount" id="total_amount" class="form-control" 
                            value="<?php echo $order['total_amount']; ?>" step="0.01" min="0" required>
+                </div>
+
+                <?php
+                    $eo_ship_name = $order['shipping_name'] ?: ($order['buyer_full_name'] ?: $order['buyer_name']);
+                    $eo_ship_phone = $order['shipping_phone'] ?: ($order['profile_phone'] ?? '');
+                    $eo_ship_addr = $order['shipping_address'] ?: ($order['profile_address'] ?? '');
+                    $eo_notes = $order['delivery_notes'] ?? '';
+                ?>
+                <div class="form-group">
+                    <label for="shipping_name"><i class="fas fa-user"></i> Recipient Name</label>
+                    <input type="text" name="shipping_name" id="shipping_name" class="form-control"
+                           value="<?php echo htmlspecialchars($eo_ship_name); ?>">
+                </div>
+
+                <div class="form-group">
+                    <label for="shipping_phone"><i class="fas fa-phone"></i> Delivery Phone</label>
+                    <input type="text" name="shipping_phone" id="shipping_phone" class="form-control"
+                           value="<?php echo htmlspecialchars($eo_ship_phone); ?>">
+                </div>
+
+                <div class="form-group">
+                    <label for="shipping_address"><i class="fas fa-map-marker-alt"></i> Delivery Address</label>
+                    <textarea name="shipping_address" id="shipping_address" rows="3" class="form-control"><?php echo htmlspecialchars($eo_ship_addr); ?></textarea>
+                </div>
+
+                <div class="form-group">
+                    <label for="delivery_notes"><i class="fas fa-sticky-note"></i> Delivery Instructions</label>
+                    <input type="text" name="delivery_notes" id="delivery_notes" class="form-control"
+                           value="<?php echo htmlspecialchars($eo_notes); ?>">
                 </div>
 
                 <!-- Order Items -->
@@ -712,7 +494,7 @@ try {
                                                    onchange="updateSubtotal(this, <?php echo $item['price']; ?>)">
                                         </td>
                                         <td>
-                                            $<input type="number" name="items[<?php echo $item['id']; ?>][price]" 
+                                            ₹<input type="number" name="items[<?php echo $item['id']; ?>][price]"
                                                     value="<?php echo $item['price']; ?>" 
                                                     step="0.01" min="0" class="table-input"
                                                     onchange="updateSubtotal(this.parentNode.previousElementSibling.querySelector('input'), this.value)">

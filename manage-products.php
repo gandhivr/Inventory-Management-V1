@@ -8,6 +8,7 @@ session_start();
 // PDO (PHP Data Objects) provides secure database connectivity with prepared statements
 // This file typically contains database credentials and connection configuration
 require_once 'config/database.php';
+require_once 'includes/thumbnail.php'; // ps_make_thumbnail(), ps_delete_thumbnail()
 
 // Check if user is logged in and has admin privileges
 // This is critical security check - only admin users should be able to manage products
@@ -18,6 +19,65 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
     header("Location: login.php");
     // exit() stops script execution immediately to prevent further processing
     exit();
+}
+
+// Hide a product from the shop (with a reason the seller sees) or show it again: POST + CSRF.
+require_once 'includes/admin.php';
+
+/** Product name for the activity log ('' if the product doesn't exist). */
+function mp_product_name(PDO $pdo, $id)
+{
+    $stmt = $pdo->prepare('SELECT name FROM products WHERE id = ?');
+    $stmt->execute([(int) $id]);
+    return (string) $stmt->fetchColumn();
+}
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['visibility_action'])) {
+    $back = admin_safe_return($_POST['return'] ?? '', 'manage-products.php');
+    if (!csrf_valid()) {
+        $_SESSION['message'] = 'Your session expired. Please try again.';
+        $_SESSION['msg_type'] = 'danger';
+    } else {
+        $pid = (isset($_POST['product_id']) && is_scalar($_POST['product_id'])) ? (int) $_POST['product_id'] : 0;
+        $reason = (isset($_POST['reason']) && is_string($_POST['reason'])) ? $_POST['reason'] : '';
+        [$ok, $msg] = admin_set_product_hidden($pdo, $pid, $_POST['visibility_action'] === 'hide', $reason);
+        $_SESSION['message'] = $msg;
+        $_SESSION['msg_type'] = $ok ? 'success' : 'danger';
+    }
+    header('Location: ' . $back);
+    exit();
+}
+
+// Safely remove a product image file from the server.
+// Only a file whose real path is inside uploads/products is removed, so a strange path saved
+// in the database (for example "../config/database.php") can never delete any other file.
+// A file that another product row still uses is kept, and a missing file is simply ignored.
+if (!function_exists('delete_product_image_file')) {
+    function delete_product_image_file($pdo, $path) {
+        // Nothing to remove when no image path was saved
+        if (empty($path)) {
+            return;
+        }
+        // Keep the file if any product (active or soft deleted) still points at it
+        try {
+            $stmt = $pdo->prepare("SELECT COUNT(*) FROM products WHERE image = ? OR image_path = ?");
+            $stmt->execute([$path, $path]);
+            if ($stmt->fetchColumn() > 0) {
+                return;
+            }
+        } catch (PDOException $e) {
+            return; // If we cannot check, keeping the file is the safe choice
+        }
+        // realpath() gives the full real path, or false when the file or folder does not exist
+        $uploads_dir = realpath(__DIR__ . '/uploads/products');
+        $real_file = realpath(__DIR__ . '/' . $path);
+        if ($uploads_dir !== false && $real_file !== false && is_file($real_file)
+            && strpos($real_file, $uploads_dir . DIRECTORY_SEPARATOR) === 0) {
+            // unlink() deletes the file; @ hides a warning so a locked file cannot break the redirect
+            if (@unlink($real_file)) {
+                ps_delete_thumbnail($path); // and the small card-sized copy of it
+            }
+        }
+    }
 }
 
 // Handle Soft Delete Product (marks as deleted but keeps data)
@@ -43,6 +103,9 @@ if (isset($_GET['soft_delete'])) {
         // Check if any rows were affected (product existed and wasn't already deleted)
         // rowCount() returns number of affected rows - 0 means product not found or already deleted
         if ($stmt->rowCount() > 0) {
+            // The product can't be bought any more, so take it out of every shopper's cart
+            $pdo->prepare("DELETE FROM cart WHERE product_id = ?")->execute([$id]);
+            activity_log($pdo, 'product.delete', 'product', (int) $id, mp_product_name($pdo, $id) . ' (moved to deleted items, can be restored)');
             // Set success message in session for display after redirect
             $_SESSION['message'] = "Product soft deleted successfully! (Can be restored)";
             $_SESSION['msg_type'] = "warning"; // Bootstrap alert class for styling
@@ -75,7 +138,8 @@ if (isset($_GET['hard_delete'])) {
         // Get the image path before permanently deleting the record
         // We need image path to delete the physical file from server
         // Must retrieve this BEFORE deleting database record
-        $stmt = $pdo->prepare("SELECT image FROM products WHERE id = ?");
+        // Both columns are read: image (current) and image_path (older column that can hold a second file)
+        $stmt = $pdo->prepare("SELECT name, image, image_path FROM products WHERE id = ?");
         $stmt->execute([$id]);
         $product = $stmt->fetch(); // Fetch single record as associative array
         
@@ -85,11 +149,14 @@ if (isset($_GET['hard_delete'])) {
         $stmt = $pdo->prepare("DELETE FROM products WHERE id = ?");
         $stmt->execute([$id]);
         
-        // Delete the associated image file from server if it exists
+        // Delete the associated image files from server if they exist
         // This prevents orphaned files from accumulating on server
-        // Check both database field exists AND physical file exists
-        if ($product && $product['image'] && file_exists($product['image'])) {
-            unlink($product['image']); // Remove file from filesystem permanently
+        // This runs only after the DELETE above succeeded (a failed DELETE jumps to catch),
+        // and the helper only removes files that really sit inside uploads/products
+        if ($product) {
+            activity_log($pdo, 'product.delete', 'product', (int) $id, $product['name'] . ' (permanently deleted)');
+            delete_product_image_file($pdo, $product['image']);
+            delete_product_image_file($pdo, $product['image_path']);
         }
         
         // Set success message for permanent deletion
@@ -120,6 +187,7 @@ if (isset($_GET['restore'])) {
         
         // Check if restoration was successful (product existed in deleted state)
         if ($stmt->rowCount() > 0) {
+            activity_log($pdo, 'product.unhide', 'product', (int) $id, mp_product_name($pdo, $id) . ' (restored from deleted items)');
             $_SESSION['message'] = "Product restored successfully!";
             $_SESSION['msg_type'] = "success";
         } else {
@@ -147,7 +215,20 @@ if (isset($_POST['update_product'])) {
     $description = $_POST['description']; // Product description
     $price = $_POST['price']; // Product price
     $stock_quantity = $_POST['stock_quantity']; // Current stock level
-    $current_image = $_POST['current_image'] ?? ''; // Current image path (null coalescing for safety)
+    // Current image path is read from the database, NOT from the hidden "current_image" form field.
+    // A form field can be changed in the browser, and we must never save or delete a file path
+    // that does not really belong to this product.
+    try {
+        $stmt = $pdo->prepare("SELECT image FROM products WHERE id = ?");
+        $stmt->execute([$id]);
+        $current_image = $stmt->fetchColumn() ?: ''; // '' when the product has no image
+    } catch (PDOException $e) {
+        $_SESSION['message'] = "Error updating product: " . $e->getMessage();
+        $_SESSION['msg_type'] = "danger";
+        header("Location: manage-products.php");
+        exit();
+    }
+    $old_image_to_remove = null; // Old image file to remove once the update has been saved
     
     // Handle image upload
     // Default to keeping current image - only change if new image uploaded
@@ -169,12 +250,13 @@ if (isset($_POST['update_product'])) {
         
         // Extract and validate file extension for security
         $file_extension = strtolower(pathinfo($_FILES['image']['name'], PATHINFO_EXTENSION));
-        $allowed_types = ['jpg', 'jpeg', 'jfif', 'png', 'gif', 'webp', 'bmp', 'svg', 'tiff', 'tif']; // All common image types
+        // SVG is NOT allowed: an SVG file can contain JavaScript that runs when the image is opened
+        $allowed_types = ['jpg', 'jpeg', 'jfif', 'png', 'gif', 'webp', 'bmp', 'tiff', 'tif']; // All common image types
         
-        // Also validate MIME type for additional security
+        // Also validate MIME type for additional security (no image/svg+xml, for the same reason)
         $allowed_mime_types = [
             'image/jpeg', 'image/jpg', 'image/pjpeg', 'image/png', 'image/gif',
-            'image/webp', 'image/bmp', 'image/x-windows-bmp', 'image/svg+xml',
+            'image/webp', 'image/bmp', 'image/x-windows-bmp',
             'image/tiff', 'image/x-tiff'
         ];
         $file_mime_type = mime_content_type($_FILES['image']['tmp_name']);
@@ -189,10 +271,11 @@ if (isset($_POST['update_product'])) {
             // Move uploaded file from temporary location to permanent location
             if (move_uploaded_file($_FILES['image']['tmp_name'], $target_file)) {
                 // Delete old image if it exists to prevent orphaned files
-                if ($current_image && file_exists($current_image)) {
-                    unlink($current_image); // Remove old image file
-                }
+                // It is removed only AFTER the database update below succeeds, so a failed
+                // update never leaves the product pointing at a deleted file
+                $old_image_to_remove = $current_image;
                 $image_path = $target_file; // Update image path to new file
+                ps_make_thumbnail($target_file); // small copy for product cards
             } else {
                 $_SESSION['message'] = "Error uploading image file.";
                 $_SESSION['msg_type'] = "danger";
@@ -208,6 +291,9 @@ if (isset($_POST['update_product'])) {
         // Prepared statement prevents SQL injection attacks
         $stmt = $pdo->prepare("UPDATE products SET name = ?, description = ?, price = ?, stock_quantity = ?, image = ? WHERE id = ?");
         $stmt->execute([$name, $description, $price, $stock_quantity, $image_path, $id]);
+        
+        // The product now uses the new image, so remove the old file (safely, inside uploads/products only)
+        delete_product_image_file($pdo, $old_image_to_remove);
         
         // Success message with image info for debugging
         if ($image_path && $image_path !== $current_image) {
@@ -229,20 +315,26 @@ if (isset($_POST['update_product'])) {
 // This creates toggle functionality between active and deleted products
 // URL parameter 'show_deleted=1' switches to deleted view
 $show_deleted = isset($_GET['show_deleted']) && $_GET['show_deleted'] == '1';
+$show_hidden = !$show_deleted && isset($_GET['visibility']) && $_GET['visibility'] === 'hidden';
 
-// Fetch products based on current view (active or deleted)
-// Conditional query execution based on current view mode
+// Fetch products based on current view (active, hidden or deleted), with the seller's store and approval
+$mp_select = "SELECT p.id, p.name, p.description, p.price, p.stock_quantity, p.image, p.deleted_at,
+                     p.is_hidden, p.hidden_reason, p.hidden_at,
+                     COALESCE(NULLIF(sp.company_name, ''), u.username, 'Unknown seller') AS store_name,
+                     COALESCE(sp.approval_status, 'approved') AS approval_status, u.status AS seller_status
+              FROM products p
+              LEFT JOIN users u ON u.id = p.supplier_id
+              LEFT JOIN supplier_profile sp ON sp.user_id = p.supplier_id";
 try {
     if ($show_deleted) {
-        // Show only soft-deleted products
-        // Include deleted_at timestamp for display in deleted products view
-        // ORDER BY deleted_at DESC shows most recently deleted first
-        $stmt = $pdo->query("SELECT id, name, description, price, stock_quantity, image, deleted_at FROM products WHERE is_deleted = 1 ORDER BY deleted_at DESC");
+        // Soft-deleted products, most recently deleted first
+        $stmt = $pdo->query("$mp_select WHERE p.is_deleted = 1 ORDER BY p.deleted_at DESC");
+    } elseif ($show_hidden) {
+        // Products an admin has hidden from the shop
+        $stmt = $pdo->query("$mp_select WHERE p.is_deleted = 0 AND p.is_hidden = 1 ORDER BY p.hidden_at DESC");
     } else {
-        // Show only active (non-deleted) products
-        // is_deleted = 0 filters out soft-deleted products
-        // ORDER BY id DESC shows newest products first
-        $stmt = $pdo->query("SELECT id, name, description, price, stock_quantity, image FROM products WHERE is_deleted = 0 ORDER BY id DESC");
+        // Active (non-deleted) products, newest first
+        $stmt = $pdo->query("$mp_select WHERE p.is_deleted = 0 ORDER BY p.id DESC");
     }
     // Fetch all matching products as associative array
     $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -260,11 +352,14 @@ try {
     $active_count = $pdo->query("SELECT COUNT(*) FROM products WHERE is_deleted = 0")->fetchColumn();
     // Count soft-deleted products for "View Deleted Products" button
     $deleted_count = $pdo->query("SELECT COUNT(*) FROM products WHERE is_deleted = 1")->fetchColumn();
+    $hidden_count = $pdo->query("SELECT COUNT(*) FROM products WHERE is_deleted = 0 AND is_hidden = 1")->fetchColumn();
 } catch (PDOException $e) {
     // Set counts to zero if database error occurs
     $active_count = 0;
     $deleted_count = 0;
+    $hidden_count = 0;
 }
+$mp_return = $show_hidden ? 'manage-products.php?visibility=hidden' : 'manage-products.php';
 ?>
 
 <!DOCTYPE html>
@@ -278,912 +373,84 @@ try {
     <!-- Font Awesome icons library for UI icons -->
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <!-- Unified Dashboard CSS -->
-    <link rel="stylesheet" href="css/professional-admin.css?v=<?php echo time(); ?>">
+    <link rel="stylesheet" href="css/professional-admin.css?v=3">
     <style>
-        /* IMMEDIATE TEXT VISIBILITY FIX - OVERRIDE EVERYTHING */
-        
-        /* Force ALL elements to be visible */
-        *, *::before, *::after {
-            color: #f8fafc !important;
-        }
-        
-        /* Force table elements specifically */
-        table, table *, .table, .table * {
-            color: #f8fafc !important;
-            background: transparent !important;
-        }
-        
-        /* Force table cells */
-        td, th, .table td, .table th {
-            color: #f8fafc !important;
-            background: transparent !important;
-        }
-        
-        /* Force all text content */
-        p, span, div, strong, b, em, i, small {
-            color: #f8fafc !important;
-        }
-        
-        /* Override Bootstrap completely */
-        .text-success { color: #10b981 !important; }
-        .text-muted { color: #cbd5e1 !important; }
-        .text-primary { color: #3b82f6 !important; }
-        .text-secondary { color: #6b7280 !important; }
-        .text-dark { color: #f8fafc !important; }
-        .text-light { color: #f8fafc !important; }
-        
-        /* Professional Manage Products CSS */
-        body {
-            background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%) !important;
-            background-attachment: fixed !important;
-            color: #f8fafc !important;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
-            min-height: 100vh !important;
-        }
-        
-        /* Professional Grid Background */
-        body::before {
-            content: '';
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background-image: 
-                linear-gradient(rgba(59, 130, 246, 0.03) 1px, transparent 1px),
-                linear-gradient(90deg, rgba(59, 130, 246, 0.03) 1px, transparent 1px);
-            background-size: 40px 40px;
-            pointer-events: none;
-            z-index: 0;
-        }
-        
-        .container-fluid {
-            position: relative;
-            z-index: 1;
-        }
-        
-        /* Navigation Styling */
-        .navbar-custom {
-            background: rgba(15, 23, 42, 0.9) !important;
-            backdrop-filter: blur(20px) !important;
-            border-bottom: 1px solid rgba(59, 130, 246, 0.2) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-        }
-        
-        .navbar-brand {
-            color: #f8fafc !important;
-            font-weight: 800 !important;
-            font-size: 1.5rem !important;
-        }
-        
-        .navbar-brand i {
-            color: #10b981 !important;
-            filter: drop-shadow(0 0 8px rgba(16, 185, 129, 0.4)) !important;
-        }
-        
-        /* Page Header */
-        .page-header {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1rem !important;
-            padding: 2rem !important;
-            margin-bottom: 2rem !important;
-            border: 1px solid rgba(16, 185, 129, 0.2) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-        }
-        
-        .page-header h1 {
-            color: #f8fafc !important;
-            font-size: 2.25rem !important;
-            font-weight: 800 !important;
-            margin-bottom: 0.5rem !important;
-        }
-        
-        .page-header h1 i {
-            color: #10b981 !important;
-            filter: drop-shadow(0 0 8px rgba(16, 185, 129, 0.4)) !important;
-        }
-        
-        /* Table Container */
-        .table-container {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1rem !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-            overflow: hidden !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        /* Table Styling */
-        .table {
-            color: #f8fafc !important;
-            background: transparent !important;
-            margin-bottom: 0 !important;
-        }
-        
-        .table th {
-            color: #f8fafc !important;
-            background: rgba(16, 185, 129, 0.1) !important;
-            border-color: rgba(16, 185, 129, 0.2) !important;
-            font-weight: 600 !important;
-            text-transform: uppercase !important;
-            letter-spacing: 0.05em !important;
-            font-size: 0.875rem !important;
-            padding: 1rem 0.75rem !important;
-        }
-        
-        .table th i {
-            color: #10b981 !important;
-            margin-right: 0.5rem !important;
-        }
-        
-        .table td {
-            color: #f8fafc !important;
-            border-color: rgba(255, 255, 255, 0.05) !important;
-            padding: 1rem 0.75rem !important;
-            vertical-align: middle !important;
-        }
-        
-        .table-hover tbody tr:hover {
-            background: rgba(16, 185, 129, 0.08) !important;
-            color: #f8fafc !important;
-            transform: translateX(2px) !important;
-            transition: all 0.3s ease !important;
-        }
-        
-        .table-hover tbody tr:hover td {
-            color: #f8fafc !important;
-        }
-        
-        /* Product Name and Description */
-        .table td strong {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-            font-size: 1rem !important;
-        }
-        
-        .table td .text-muted {
-            color: #cbd5e1 !important;
-            font-size: 0.875rem !important;
-        }
-        
-        /* Price Styling */
-        .price {
-            color: #10b981 !important;
-            font-weight: 700 !important;
-            font-size: 1.1rem !important;
-        }
-        
-        /* Stock Badges */
-        .badge {
-            font-weight: 600 !important;
-            padding: 0.4rem 0.8rem !important;
-            border-radius: 0.375rem !important;
-            font-size: 0.75rem !important;
-            text-transform: uppercase !important;
-            letter-spacing: 0.05em !important;
-        }
-        
-        .bg-success {
-            background: #10b981 !important;
-            color: white !important;
-        }
-        
-        .bg-warning {
-            background: #f59e0b !important;
-            color: white !important;
-        }
-        
-        .bg-danger {
-            background: #ef4444 !important;
-            color: white !important;
-        }
-        
-        /* Buttons */
-        .btn {
-            font-weight: 600 !important;
-            padding: 0.5rem 1rem !important;
-            border-radius: 0.375rem !important;
-            border: none !important;
-            transition: all 0.3s ease !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            gap: 0.375rem !important;
-            font-size: 0.875rem !important;
-        }
-        
-        .btn-primary {
-            background: #3b82f6 !important;
-            color: white !important;
-        }
-        
-        .btn-primary:hover {
-            background: #1d4ed8 !important;
-            transform: translateY(-1px) !important;
-            box-shadow: 0 4px 6px -1px rgba(59, 130, 246, 0.4) !important;
-            color: white !important;
-        }
-        
-        .btn-success {
-            background: #10b981 !important;
-            color: white !important;
-        }
-        
-        .btn-success:hover {
-            background: #059669 !important;
-            transform: translateY(-1px) !important;
-            box-shadow: 0 4px 6px -1px rgba(16, 185, 129, 0.4) !important;
-            color: white !important;
-        }
-        
-        .btn-warning {
-            background: #f59e0b !important;
-            color: white !important;
-        }
-        
-        .btn-warning:hover {
-            background: #d97706 !important;
-            transform: translateY(-1px) !important;
-            box-shadow: 0 4px 6px -1px rgba(245, 158, 11, 0.4) !important;
-            color: white !important;
-        }
-        
-        .btn-danger {
-            background: #ef4444 !important;
-            color: white !important;
-        }
-        
-        .btn-danger:hover {
-            background: #dc2626 !important;
-            transform: translateY(-1px) !important;
-            box-shadow: 0 4px 6px -1px rgba(239, 68, 68, 0.4) !important;
-            color: white !important;
-        }
-        
-        /* FORCE TEXT VISIBILITY - CRITICAL OVERRIDES */
-        
-        /* Force all table text to be visible */
-        .table td, .table th {
-            color: #f8fafc !important;
-            background: transparent !important;
-        }
-        
-        /* Force product ID visibility */
-        .table td:first-child {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-            font-size: 1rem !important;
-        }
-        
-        /* Force product name visibility */
-        .table td:nth-child(3) {
-            color: #f8fafc !important;
-        }
-        
-        .table td:nth-child(3) strong {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-            font-size: 1.1rem !important;
-        }
-        
-        /* Force description visibility */
-        .table td:nth-child(4) {
-            color: #cbd5e1 !important;
-            font-size: 0.9rem !important;
-        }
-        
-        /* Force supplier name visibility */
-        .table td:nth-child(5) {
-            color: #f8fafc !important;
-            font-weight: 600 !important;
-        }
-        
-        /* Force price visibility */
-        .table td:nth-child(6) {
-            color: #10b981 !important;
-            font-weight: 700 !important;
-            font-size: 1.1rem !important;
-        }
-        
-        /* Force stock visibility */
-        .table td:nth-child(7) {
-            color: #f8fafc !important;
-            font-weight: 600 !important;
-        }
-        
-        /* Force all text elements to be visible */
-        .table * {
-            color: #f8fafc !important;
-        }
-        
-        .table .text-muted {
-            color: #cbd5e1 !important;
-        }
-        
-        .table .price, .table .amount {
-            color: #10b981 !important;
-        }
-        
-        /* Override any Bootstrap or other CSS that might be hiding text */
-        .table tbody tr td {
-            color: #f8fafc !important;
-            font-size: 0.95rem !important;
-        }
-        
-        .table tbody tr:hover td {
-            color: #f8fafc !important;
-        }
-        
-        /* Force visibility for specific content */
-        .table td strong,
-        .table td b {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-        }
-        
-        .table td small {
-            color: #cbd5e1 !important;
-        }
-        
-        /* Force table header visibility */
-        .table thead th {
-            color: #f8fafc !important;
-            background: rgba(16, 185, 129, 0.1) !important;
-            font-weight: 700 !important;
-        }
-        
-        /* Override any conflicting styles */
-        .table-responsive .table td {
-            color: #f8fafc !important;
-        }
-        
-        /* Force container background */
-        .table-responsive {
-            background: rgba(30, 41, 59, 0.95) !important;
-            border-radius: 1rem !important;
-            padding: 1rem !important;
-        }
-        
-        /* Additional text visibility fixes */
-        td[style*="color"] {
-            color: #f8fafc !important;
-        }
-        
-        /* Force visibility for any inline styled elements */
-        [style*="color: #"] {
-            color: #f8fafc !important;
-        }
-        
-        /* Ensure no text is hidden */
-        .table td:not(.badge):not(.btn) {
-            color: #f8fafc !important;
-        }
-        
-        /* Product name specific styling */
-        .product-name {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-            font-size: 1.1rem !important;
-        }
-        
-        /* Description specific styling */
-        .product-description {
-            color: #cbd5e1 !important;
-            font-size: 0.9rem !important;
-            line-height: 1.4 !important;
-        }
-        
-        /* ID specific styling */
-        .product-id {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-            font-family: 'JetBrains Mono', monospace !important;
-        }
-        
-        /* Supplier specific styling */
-        .supplier-name {
-            color: #f8fafc !important;
-            font-weight: 600 !important;
-        }
-        
-        /* BOOTSTRAP OVERRIDE - CRITICAL TEXT VISIBILITY FIXES */
-        
-        /* Override Bootstrap text colors */
-        .table .text-success {
-            color: #10b981 !important;
-        }
-        
-        .table .text-muted {
-            color: #cbd5e1 !important;
-        }
-        
-        .table .fw-bold {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-        }
-        
-        /* Override table-dark class */
-        .table-dark th {
-            color: #f8fafc !important;
-            background: rgba(16, 185, 129, 0.1) !important;
-            border-color: rgba(16, 185, 129, 0.2) !important;
-        }
-        
-        /* Override table-striped */
-        .table-striped > tbody > tr:nth-of-type(odd) > td {
-            background: rgba(16, 185, 129, 0.03) !important;
-            color: #f8fafc !important;
-        }
-        
-        .table-striped > tbody > tr:nth-of-type(even) > td {
-            background: transparent !important;
-            color: #f8fafc !important;
-        }
-        
-        /* Override table-hover */
-        .table-hover > tbody > tr:hover > td {
-            background: rgba(16, 185, 129, 0.08) !important;
-            color: #f8fafc !important;
-        }
-        
-        /* Force all table cell content to be visible */
-        .table td * {
-            color: inherit !important;
-        }
-        
-        .table td strong {
-            color: #f8fafc !important;
-        }
-        
-        .table td span {
-            color: inherit !important;
-        }
-        
-        .table td span.text-success {
-            color: #10b981 !important;
-        }
-        
-        /* Specific fixes for product data */
-        .table tbody tr td:nth-child(1) strong {
-            color: #f8fafc !important; /* ID */
-        }
-        
-        .table tbody tr td:nth-child(3) strong {
-            color: #f8fafc !important; /* Product Name */
-        }
-        
-        .table tbody tr td:nth-child(4) {
-            color: #cbd5e1 !important; /* Description */
-        }
-        
-        .table tbody tr td:nth-child(5) span {
-            color: #10b981 !important; /* Price */
-        }
-        
-        /* Badge overrides */
-        .badge.bg-success {
-            background: #10b981 !important;
-            color: white !important;
-        }
-        
-        .badge.bg-warning {
-            background: #f59e0b !important;
-            color: white !important;
-        }
-        
-        .badge.bg-danger {
-            background: #ef4444 !important;
-            color: white !important;
-        }
-        
-        /* Small text overrides */
-        .table small {
-            color: #94a3b8 !important;
-        }
-        
-        /* Deleted row styling */
-        .deleted-row td {
-            color: #94a3b8 !important;
-            opacity: 0.7 !important;
-        }
-        
-        .deleted-row td strong {
-            color: #94a3b8 !important;
-        }
-        
-        /* Force visibility for any remaining hidden text */
-        .table-container * {
-            color: #f8fafc !important;
-        }
-        
-        .table-container .text-success {
-            color: #10b981 !important;
-        }
-        
-        .table-container .text-muted {
-            color: #cbd5e1 !important;
-        }
-        
-        .table-container .text-warning {
-            color: #f59e0b !important;
-        }
-        
-        .table-container .text-danger {
-            color: #ef4444 !important;
-        }
-        
-        /* Additional Bootstrap class overrides */
-        .table .fw-normal {
-            color: #f8fafc !important;
-        }
-        
-        .table .fw-light {
-            color: #cbd5e1 !important;
-        }
-        
-        .table .fw-semibold {
-            color: #f8fafc !important;
-        }
-        
-        /* Ensure no Bootstrap utility classes hide text */
-        .table [class*="text-"] {
-            opacity: 1 !important;
-            visibility: visible !important;
-        }
-
-        /* Custom CSS for product image display in table */
         .product-image {
-            width: 80px;
-            height: 80px;
+            width: 56px;
+            height: 56px;
             object-fit: cover;
-            border-radius: 8px;
-            border: 2px solid rgba(16, 185, 129, 0.3) !important;
-            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06) !important;
-            transition: all 0.3s ease !important;
+            border-radius: 10px;
+            border: 1px solid #e2e8f0;
             cursor: pointer;
+            transition: transform 0.2s ease, box-shadow 0.2s ease;
         }
-        
         .product-image:hover {
-            transform: scale(1.05) !important;
-            border-color: #10b981 !important;
-            box-shadow: 0 10px 15px -3px rgba(16, 185, 129, 0.4), 0 4px 6px -2px rgba(16, 185, 129, 0.05) !important;
+            transform: scale(1.06);
+            box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
         }
-        
-        .product-placeholder {
-            width: 80px;
-            height: 80px;
-            background: rgba(16, 185, 129, 0.1) !important;
-            border: 2px solid rgba(16, 185, 129, 0.3) !important;
-            border-radius: 8px;
-            display: flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            color: #10b981 !important;
-            font-weight: 600 !important;
-            font-size: 0.75rem !important;
-        }
-        
-        /* Dropdown Menus */
-        .dropdown-menu {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border: 1px solid rgba(255, 255, 255, 0.2) !important;
-            border-radius: 0.75rem !important;
-            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04) !important;
-        }
-        
-        .dropdown-item {
-            color: #f8fafc !important;
-            padding: 0.75rem 1rem !important;
-            transition: all 0.3s ease !important;
-        }
-        
-        .dropdown-item:hover {
-            background: rgba(16, 185, 129, 0.1) !important;
-            color: #10b981 !important;
-            transform: translateX(4px) !important;
-        }
-        
-        /* Alert Messages */
-        .alert {
-            border-radius: 0.75rem !important;
-            border: none !important;
-            padding: 1rem 1.5rem !important;
-            margin-bottom: 1.5rem !important;
-            font-weight: 500 !important;
-        }
-        
-        .alert-success {
-            background: rgba(16, 185, 129, 0.1) !important;
-            color: #10b981 !important;
-            border-left: 4px solid #10b981 !important;
-        }
-        
-        .alert-danger {
-            background: rgba(239, 68, 68, 0.1) !important;
-            color: #ef4444 !important;
-            border-left: 4px solid #ef4444 !important;
-        }
-        
-        /* Search and Filter */
-        .form-control {
-            background: rgba(255, 255, 255, 0.05) !important;
-            border: 1px solid rgba(255, 255, 255, 0.2) !important;
-            color: #f8fafc !important;
-            border-radius: 0.5rem !important;
-            padding: 0.75rem 1rem !important;
-        }
-        
-        .form-control:focus {
-            background: rgba(255, 255, 255, 0.1) !important;
-            border-color: #10b981 !important;
-            box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.4) !important;
-            color: #f8fafc !important;
-        }
-        
-        .form-control::placeholder {
-            color: #94a3b8 !important;
-        }
-        
-        /* Pagination */
-        .pagination .page-link {
-            background: rgba(30, 41, 59, 0.95) !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            color: #f8fafc !important;
-        }
-        
-        .pagination .page-link:hover {
-            background: rgba(16, 185, 129, 0.1) !important;
-            border-color: #10b981 !important;
-            color: #10b981 !important;
-        }
-        
-        .pagination .page-item.active .page-link {
-            background: #10b981 !important;
-            border-color: #10b981 !important;
-            color: white !important;
-        }
-        
-        .product-image:hover {
-            transform: scale(1.1);
-            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
-            z-index: 10;
-            position: relative;
-        }
-        
-        /* CSS for image preview in edit modal */
-        .preview-image {
-            max-width: 200px;
-            max-height: 150px;
-            border-radius: 8px;
-            margin-top: 10px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.1);
-        }
-        
-        /* Placeholder styling when no image is available */
         .no-image-placeholder {
-            width: 80px;
-            height: 80px;
-            background: linear-gradient(135deg, #e9ecef, #f8f9fa);
-            border-radius: 8px;
+            width: 56px;
+            height: 56px;
+            border-radius: 10px;
+            background: #f1f5f9;
+            border: 1px dashed #cbd5e1;
             display: flex;
             align-items: center;
             justify-content: center;
-            color: #6c757d;
-            border: 2px dashed #dee2e6;
-            transition: all 0.3s ease;
+            color: #94a3b8;
         }
-        
-        .no-image-placeholder:hover {
-            background: linear-gradient(135deg, #dee2e6, #e9ecef);
-            color: #495057;
+        .preview-image {
+            max-width: 100%;
+            max-height: 220px;
+            border-radius: 10px;
+            border: 1px solid #e2e8f0;
+            object-fit: contain;
         }
-        
-        .no-image-placeholder i {
-            font-size: 1.5rem;
-        }
-        
-        /* Styling for soft-deleted product rows */
         .deleted-row {
-            background-color: #fff3cd; /* Light yellow background */
-            opacity: 0.8; /* Slightly transparent to indicate deleted state */
+            background-color: #fef2f2 !important;
+            opacity: 0.85;
         }
-        
-        /* Enhanced table styling */
-        .table th {
-            background-color: #f8f9fa;
-            border-top: none;
-            font-weight: 600;
-            color: #495057;
-        }
-        
-        .table tbody tr:hover {
-            background-color: #f8f9fa;
-        }
-        
-        /* Product name styling */
-        .product-name {
-            font-weight: 600;
-            color: #495057;
-        }
-        
-        /* Price styling */
-        .product-price {
-            font-weight: 700;
-            font-size: 1.1rem;
-        }
-        
-        /* Stock badge improvements */
-        .badge {
-            font-size: 0.75rem;
-            padding: 0.5em 0.75em;
-        }
-        
-        /* Action buttons styling */
-        .btn-sm {
-            padding: 0.375rem 0.5rem;
-            margin: 0 2px;
-        }
-        
-        /* Card enhancements */
-        .card {
-            box-shadow: 0 0.125rem 0.25rem rgba(0, 0, 0, 0.075);
-            border: 1px solid rgba(0, 0, 0, 0.125);
-        }
-        
-        .card-header {
-            background-color: #f8f9fa;
-            border-bottom: 1px solid rgba(0, 0, 0, 0.125);
-        }
-        
-        /* Image modal preview */
         .image-modal {
             display: none;
             position: fixed;
-            z-index: 1000;
-            left: 0;
-            top: 0;
-            width: 100%;
-            height: 100%;
-            background-color: rgba(0,0,0,0.8);
-            cursor: pointer;
+            z-index: 2000;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.72);
+            backdrop-filter: blur(4px);
+            padding: 2rem;
+            text-align: center;
         }
-        
         .image-modal img {
-            position: absolute;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
             max-width: 90%;
-            max-height: 90%;
-            border-radius: 8px;
+            max-height: 85vh;
+            border-radius: 12px;
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.35);
+            background: #ffffff;
         }
-        
-        /* Modal Styling Fixes */
-        .modal-content {
-            background: rgba(30, 41, 59, 0.98) !important;
-            border: 1px solid rgba(16, 185, 129, 0.3) !important;
-            border-radius: 1rem !important;
-            color: #f8fafc !important;
+        .table thead th {
+            background: #f8fafc;
+            color: #334155;
+            font-weight: 600;
+            border-bottom: 1px solid #e2e8f0;
         }
-        
-        .modal-header {
-            background: rgba(16, 185, 129, 0.1) !important;
-            border-bottom: 1px solid rgba(16, 185, 129, 0.3) !important;
-            color: #f8fafc !important;
+        .table-dark th {
+            background: #f1f5f9 !important;
+            color: #0f172a !important;
+            border-color: #e2e8f0 !important;
         }
-        
-        .modal-title {
-            color: #f8fafc !important;
-            font-weight: 700 !important;
-        }
-        
-        .modal-body {
-            color: #f8fafc !important;
-        }
-        
-        .modal-body label {
-            color: #f8fafc !important;
-            font-weight: 600 !important;
-            margin-bottom: 0.5rem !important;
-        }
-        
-        .modal-body .form-control {
-            background: rgba(255, 255, 255, 0.1) !important;
-            border: 1px solid rgba(255, 255, 255, 0.2) !important;
-            color: #f8fafc !important;
-            display: block !important;
-            visibility: visible !important;
-            opacity: 1 !important;
-        }
-        
-        .modal-body .form-control:focus {
-            background: rgba(255, 255, 255, 0.15) !important;
-            border-color: #10b981 !important;
-            box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.3) !important;
-            color: #f8fafc !important;
-        }
-        
-        .modal-body input[type="file"] {
-            display: block !important;
-            visibility: visible !important;
-            opacity: 1 !important;
-            height: auto !important;
-            padding: 0.5rem !important;
-            cursor: pointer !important;
-        }
-        
-        .modal-body input[type="file"]::file-selector-button {
-            background: #10b981 !important;
-            color: white !important;
-            border: none !important;
-            padding: 0.5rem 1rem !important;
-            border-radius: 0.375rem !important;
-            cursor: pointer !important;
-            margin-right: 1rem !important;
-            font-weight: 600 !important;
-        }
-        
-        .modal-body input[type="file"]::file-selector-button:hover {
-            background: #059669 !important;
-        }
-        
-        .modal-body textarea {
-            background: rgba(255, 255, 255, 0.1) !important;
-            border: 1px solid rgba(255, 255, 255, 0.2) !important;
-            color: #f8fafc !important;
-        }
-        
-        .modal-body textarea:focus {
-            background: rgba(255, 255, 255, 0.15) !important;
-            border-color: #10b981 !important;
-            box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.3) !important;
-            color: #f8fafc !important;
-        }
-        
-        .modal-footer {
-            background: rgba(16, 185, 129, 0.05) !important;
-            border-top: 1px solid rgba(16, 185, 129, 0.3) !important;
-        }
-        
-        .modal-body .card {
-            background: rgba(255, 255, 255, 0.05) !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            color: #f8fafc !important;
-        }
-        
-        .modal-body .card-header {
-            background: rgba(16, 185, 129, 0.1) !important;
-            border-bottom: 1px solid rgba(16, 185, 129, 0.2) !important;
-            color: #f8fafc !important;
-        }
-        
-        .modal-body .card-body {
-            color: #f8fafc !important;
-        }
-        
-        .modal-body .text-muted {
-            color: #cbd5e1 !important;
-        }
-        
-        .modal-body .alert {
-            background: rgba(59, 130, 246, 0.1) !important;
-            border: 1px solid rgba(59, 130, 246, 0.3) !important;
-            color: #3b82f6 !important;
-        }
-        
-        .btn-close {
-            filter: invert(1) !important;
-            opacity: 0.8 !important;
-        }
-        
-        .btn-close:hover {
-            opacity: 1 !important;
+        /* "Hide" opens a small reason box under the button */
+        .mp-hide { display: inline-block; position: relative; vertical-align: middle; }
+        .mp-hide summary { list-style: none; }
+        .mp-hide summary::-webkit-details-marker { display: none; }
+        .mp-hide[open] form {
+            position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; width: 270px; text-align: left;
+            background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: .75rem;
+            box-shadow: 0 10px 24px rgba(15, 23, 42, .12);
         }
     </style>
 </head>
 <body class="bg-light">
+    <?php include 'includes/navbar.php'; ?>
     <div class="container mt-4">
         <!-- Header -->
         <!-- Page title with icon for visual identification -->
@@ -1211,6 +478,15 @@ try {
                 <!-- Toggle between active and deleted products view -->
                 <!-- PHP conditional rendering based on current view state -->
                 <?php if (!$show_deleted): ?>
+                    <?php if ($show_hidden): ?>
+                        <a href="manage-products.php" class="btn btn-success">
+                            <i class="fas fa-box"></i> All Active Products (<?php echo $active_count; ?>)
+                        </a>
+                    <?php else: ?>
+                        <a href="manage-products.php?visibility=hidden" class="btn btn-outline-dark">
+                            <i class="fas fa-eye-slash"></i> Hidden Products (<?php echo $hidden_count; ?>)
+                        </a>
+                    <?php endif; ?>
                     <!-- Show "View Deleted Products" when currently showing active products -->
                     <a href="manage-products.php?show_deleted=1" class="btn btn-warning">
                         <i class="fas fa-trash"></i> View Deleted Products (<?php echo $deleted_count; ?>)
@@ -1229,9 +505,10 @@ try {
         <?php if (isset($_SESSION['message'])): ?>
             <!-- Bootstrap alert component with dynamic styling based on message type -->
             <div class="alert alert-<?php echo $_SESSION['msg_type']; ?> alert-dismissible fade show" role="alert">
-                <?php 
+                <?php
                 // Display message and immediately clear from session to prevent re-display
-                echo $_SESSION['message']; 
+                // (escaped: messages can contain product names, which sellers type)
+                echo htmlspecialchars((string) $_SESSION['message'], ENT_QUOTES, 'UTF-8');
                 unset($_SESSION['message']); // Clear message
                 unset($_SESSION['msg_type']); // Clear message type
                 ?>
@@ -1251,6 +528,8 @@ try {
                             <?php if ($show_deleted): ?>
                                 <!-- Title for deleted products view -->
                                 <i class="fas fa-trash text-warning"></i> Deleted Products (<?php echo count($products); ?> total)
+                            <?php elseif ($show_hidden): ?>
+                                <i class="fas fa-eye-slash text-secondary"></i> Hidden from the shop (<?php echo count($products); ?> total)
                             <?php else: ?>
                                 <!-- Title for active products view -->
                                 <i class="fas fa-box text-success"></i> Active Products (<?php echo count($products); ?> total)
@@ -1320,9 +599,24 @@ try {
                                                     <?php endif; ?>
                                                 </td>
                                                 <!-- Product name with XSS protection -->
-                                                <td><strong><?php echo htmlspecialchars($product['name']); ?></strong></td>
+                                                <td>
+                                                    <strong><?php echo htmlspecialchars($product['name']); ?></strong>
+                                                    <small class="d-block text-muted"><i class="fas fa-store"></i> <?php echo htmlspecialchars($product['store_name']); ?></small>
+                                                    <?php if ((int) $product['is_hidden'] === 1): ?>
+                                                        <span class="badge bg-dark mt-1"><i class="fas fa-eye-slash"></i> Hidden</span>
+                                                        <small class="d-block text-danger"><?php echo htmlspecialchars($product['hidden_reason']); ?></small>
+                                                    <?php endif; ?>
+                                                    <?php if ($product['approval_status'] !== 'approved'): ?>
+                                                        <span class="badge bg-warning text-dark mt-1">Store <?php echo $product['approval_status'] === 'rejected' ? 'rejected' : 'not approved yet'; ?></span>
+                                                    <?php endif; ?>
+                                                    <?php if ($product['seller_status'] !== null && $product['seller_status'] !== 'active'): ?>
+                                                        <span class="badge bg-secondary mt-1">Seller account <?php echo htmlspecialchars($product['seller_status'] ?: 'inactive'); ?></span>
+                                                    <?php endif; ?>
+                                                </td>
                                                 <!-- Truncated description (first 50 characters) -->
-                                                <td><?php echo htmlspecialchars(substr($product['description'], 0, 50)) . '...'; ?></td>
+                                                <td><?php
+                                                    // description can be NULL in the database; ?? '' avoids PHP 8.1+ null notices from substr()/htmlspecialchars()
+                                                    echo htmlspecialchars(substr($product['description'] ?? '', 0, 50)) . '...'; ?></td>
                                                 <!-- Formatted price display -->
                                                 <td><span class="text-success fw-bold">₹<?php echo number_format($product['price'], 2); ?></span></td>
                                                 <!-- Stock status with colored badges -->
@@ -1340,7 +634,9 @@ try {
                                                     <td>
                                                         <small class="text-muted">
                                                             <!-- Format deletion timestamp for display -->
-                                                            <?php echo date('M j, Y g:i A', strtotime($product['deleted_at'])); ?>
+                                                            <?php
+                                                            // deleted_at can be NULL (the column allows it) and strtotime(null) gives a PHP 8.1+ notice, so show N/A instead
+                                                            echo !empty($product['deleted_at']) ? date('M j, Y g:i A', strtotime($product['deleted_at'])) : 'N/A'; ?>
                                                         </small>
                                                     </td>
                                                 <?php endif; ?>
@@ -1368,7 +664,7 @@ try {
                                                         <button class="btn btn-sm btn-primary" 
                                                                 data-product-id="<?php echo $product['id']; ?>"
                                                                 data-product-name="<?php echo htmlspecialchars($product['name'], ENT_QUOTES); ?>"
-                                                                data-product-description="<?php echo htmlspecialchars($product['description'], ENT_QUOTES); ?>"
+                                                                data-product-description="<?php echo htmlspecialchars($product['description'] ?? '', ENT_QUOTES); ?>"
                                                                 data-product-price="<?php echo $product['price']; ?>"
                                                                 data-product-stock="<?php echo $product['stock_quantity']; ?>"
                                                                 data-product-image="<?php echo htmlspecialchars($product['image'] ?? '', ENT_QUOTES); ?>"
@@ -1376,6 +672,29 @@ try {
                                                                 title="Edit Product">
                                                             <i class="fas fa-edit"></i>
                                                         </button>
+                                                        <!-- Hide from the shop (reason required) / show again: POST + CSRF -->
+                                                        <?php if ((int) $product['is_hidden'] === 1): ?>
+                                                            <form method="POST" action="manage-products.php" class="d-inline">
+                                                                <?php echo csrf_field(); ?>
+                                                                <input type="hidden" name="visibility_action" value="unhide">
+                                                                <input type="hidden" name="product_id" value="<?php echo (int) $product['id']; ?>">
+                                                                <input type="hidden" name="return" value="<?php echo htmlspecialchars($mp_return); ?>">
+                                                                <button type="submit" class="btn btn-sm btn-outline-success" title="Show in the shop again"><i class="fas fa-eye"></i> Show</button>
+                                                            </form>
+                                                        <?php else: ?>
+                                                            <details class="mp-hide">
+                                                                <summary class="btn btn-sm btn-outline-dark" title="Hide from the shop"><i class="fas fa-eye-slash"></i> Hide</summary>
+                                                                <form method="POST" action="manage-products.php">
+                                                                    <?php echo csrf_field(); ?>
+                                                                    <input type="hidden" name="visibility_action" value="hide">
+                                                                    <input type="hidden" name="product_id" value="<?php echo (int) $product['id']; ?>">
+                                                                    <input type="hidden" name="return" value="<?php echo htmlspecialchars($mp_return); ?>">
+                                                                    <label class="form-label small mb-1" for="hide-<?php echo (int) $product['id']; ?>">Reason (the seller sees this)</label>
+                                                                    <input type="text" class="form-control form-control-sm mb-2" id="hide-<?php echo (int) $product['id']; ?>" name="reason" maxlength="255" required placeholder="e.g. Photo does not match the product">
+                                                                    <button type="submit" class="btn btn-sm btn-dark">Hide product</button>
+                                                                </form>
+                                                            </details>
+                                                        <?php endif; ?>
                                                         <!-- Soft delete button -->
                                                         <a href="manage-products.php?soft_delete=<?php echo $product['id']; ?>" 
                                                            class="btn btn-sm btn-warning" 
@@ -1464,8 +783,10 @@ try {
                                 <!-- Image file input -->
                                 <div class="mb-3">
                                     <label for="edit_image" class="form-label" style="color: #f8fafc !important; font-weight: 600;">Choose File</label>
-                                    <input type="file" class="form-control" name="image" id="edit_image" accept=".jpg,.jpeg,.jfif,.png,.gif,.webp,.bmp,.svg,.tiff,.tif,image/*" onchange="previewImage(this)" style="display: block !important; visibility: visible !important; opacity: 1 !important; height: auto !important;">
-                                    <small class="text-muted" style="color: #cbd5e1 !important; display: block; margin-top: 0.5rem;">Leave empty to keep current image. Supported: JPG, PNG, GIF, WebP, BMP, SVG, TIFF. Max size: 2MB</small>
+                                    <!-- SVG is not offered because SVG files can contain scripts; exact image types are listed
+                                         instead of image/* because image/* would also let the file picker choose SVG files -->
+                                    <input type="file" class="form-control" name="image" id="edit_image" accept=".jpg,.jpeg,.jfif,.png,.gif,.webp,.bmp,.tiff,.tif,image/jpeg,image/png,image/gif,image/webp,image/bmp,image/tiff" onchange="previewImage(this)" style="display: block !important; visibility: visible !important; opacity: 1 !important; height: auto !important;">
+                                    <small class="text-muted" style="color: #cbd5e1 !important; display: block; margin-top: 0.5rem;">Leave empty to keep current image. Supported: JPG, PNG, GIF, WebP, BMP, TIFF. Max size: 2MB</small>
                                 </div>
                             </div>
                         </div>

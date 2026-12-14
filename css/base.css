@@ -1,3 +1,5 @@
+/* The shared site header (includes/navbar.php: header.ec-header, nav.ec-nav-links, nav.ec-cats) has its own styles in   */
+/* css/ecommerce-theme.css. The old header/nav rules below skip it, or they turned its menu labels into blue buttons. */
 /* Base CSS - Professional Design System Foundation */
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
@@ -420,7 +422,7 @@ a:hover {
 }
 
 /* Header */
-header {
+header:not(.ec-header) {
     background: white;
     border-bottom: 1px solid var(--gray-200);
     box-shadow: var(--shadow-sm);
@@ -436,21 +438,21 @@ header {
     padding: var(--space-4) 0;
 }
 
-header h1 {
+header:not(.ec-header) h1 {
     font-size: 1.5rem;
     font-weight: 700;
     color: var(--gray-900);
     margin: 0;
 }
 
-nav {
+nav:not(.ec-nav-links):not(.ec-cats) {
     display: flex;
     align-items: center;
     gap: var(--space-2);
     flex-wrap: wrap;
 }
 
-nav a {
+nav:not(.ec-nav-links):not(.ec-cats) a {
     color: var(--gray-600);
     text-decoration: none;
     padding: var(--space-2) var(--space-4);
@@ -460,13 +462,13 @@ nav a {
     transition: var(--transition-all);
 }
 
-nav a:hover {
+nav:not(.ec-nav-links):not(.ec-cats) a:hover {
     color: var(--gray-900);
     background: var(--gray-100);
     text-decoration: none;
 }
 
-nav span {
+nav:not(.ec-nav-links):not(.ec-cats) span {
     background: var(--primary-600);
     color: white;
     padding: var(--space-2) var(--space-4);
@@ -554,7 +556,7 @@ main {
         padding: var(--space-3) 0;
     }
     
-    nav {
+    nav:not(.ec-nav-links):not(.ec-cats) {
         justify-content: center;
         width: 100%;
     }

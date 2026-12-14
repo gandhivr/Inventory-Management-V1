@@ -4,6 +4,10 @@
  * This uses PHP mail() which works on InfinityFree
  */
 
+// Developer page: opening it sends a real email, so only logged-in admins may open it
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 $test_email = 'vrajgandhi06@gmail.com'; // Change this to your email
 
 $to = $test_email;

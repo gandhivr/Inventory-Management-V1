@@ -3,6 +3,8 @@
 session_start();
 // Include database connection configuration
 require_once 'config/database.php';
+// Shared report queries (same numbers as reports.php)
+require_once 'includes/report-data.php';
 
 // Authentication check using session variables and conditional logic
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
@@ -11,10 +13,15 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
     exit();
 }
 
-// Ternary operators for parameter validation with default values
-$start_date = isset($_GET['start_date']) ? $_GET['start_date'] : date('Y-m-d', strtotime('-30 days'));
-$end_date = isset($_GET['end_date']) ? $_GET['end_date'] : date('Y-m-d');
-$report_type = isset($_GET['type']) ? $_GET['type'] : 'summary';
+// Report period (default: last 30 days up to today, both days included; only real Y-m-d dates)
+[$start_date, $end_date] = report_dates($pdo, 30);
+// Only known report types (the type is also used in the file name); anything else is the summary
+$report_type = $_GET['type'] ?? 'summary';
+if (!in_array($report_type, ['sales', 'products', 'suppliers', 'buyers', 'orders', 'summary'], true)) {
+    $report_type = 'summary';
+}
+// Escaped period for the HTML headings
+$period_html = htmlspecialchars($start_date . ' to ' . $end_date, ENT_QUOTES, 'UTF-8');
 
 // HTTP headers for Excel file download and browser cache control
 header('Content-Type: application/vnd.ms-excel');
@@ -33,31 +40,18 @@ try {
     switch ($report_type) {
         case 'sales':
             // String concatenation for dynamic HTML content
-            echo '<h2>Sales Report - ' . $start_date . ' to ' . $end_date . '</h2>';
+            echo '<h2>Sales Report - ' . $period_html . '</h2>';
             echo '<table border="1">';
             echo '<tr style="background-color: #4CAF50; color: white; font-weight: bold;">';
-            echo '<th>Date</th><th>Orders Count</th><th>Daily Revenue</th>';
+            // Same daily figures as reports.php: all orders per day, revenue from delivered orders
+            echo '<th>Date</th><th>Orders Count</th><th>Delivered Orders</th><th>Daily Revenue (delivered orders)</th>';
             echo '</tr>';
-            
-            // Prepared statement with parameterized query for security
-            $stmt = $pdo->prepare("
-                SELECT 
-                    DATE(created_at) as date,
-                    COUNT(*) as orders_count,
-                    SUM(total_amount) as daily_revenue
-                FROM orders 
-                WHERE created_at BETWEEN ? AND ? 
-                AND status = 'completed'
-                GROUP BY DATE(created_at)
-                ORDER BY date DESC
-            ");
-            $stmt->execute([$start_date, $end_date]);
-            
-            // While loop with PDO fetch method for result iteration
-            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+
+            foreach (report_daily($pdo, $start_date, $end_date) as $row) {
                 echo '<tr>';
                 echo '<td>' . $row['date'] . '</td>';
                 echo '<td>' . $row['orders_count'] . '</td>';
+                echo '<td>' . $row['completed_count'] . '</td>';
                 echo '<td>₹' . number_format($row['daily_revenue'], 2) . '</td>';
                 echo '</tr>';
             }
@@ -66,31 +60,14 @@ try {
 
         case 'products':
             // HTML table generation for product analytics
-            echo '<h2>Top Products Report - ' . $start_date . ' to ' . $end_date . '</h2>';
+            echo '<h2>Top Products Report - ' . $period_html . '</h2>';
             echo '<table border="1">';
             echo '<tr style="background-color: #2196F3; color: white; font-weight: bold;">';
             echo '<th>Product Name</th><th>Unit Price</th><th>Total Sold</th><th>Revenue</th><th>Order Count</th>';
             echo '</tr>';
-            
-            // Complex SQL query with JOIN operations and aggregate functions
-            $stmt = $pdo->prepare("
-                SELECT 
-                    p.name,
-                    p.price,
-                    SUM(oi.quantity) as total_sold,
-                    SUM(oi.quantity * oi.price) as revenue,
-                    COUNT(DISTINCT oi.order_id) as order_count
-                FROM products p
-                JOIN order_items oi ON p.id = oi.product_id
-                JOIN orders o ON oi.order_id = o.id
-                WHERE o.created_at BETWEEN ? AND ?
-                AND o.status = 'completed'
-                GROUP BY p.id
-                ORDER BY total_sold DESC
-            ");
-            $stmt->execute([$start_date, $end_date]);
-            
-            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+
+            // Items of delivered orders only
+            foreach (report_top_products($pdo, $start_date, $end_date) as $row) {
                 echo '<tr>';
                 // XSS prevention using htmlspecialchars function
                 echo '<td>' . htmlspecialchars($row['name']) . '</td>';
@@ -105,36 +82,18 @@ try {
 
         case 'suppliers':
             // Supplier performance report generation
-            echo '<h2>Top Suppliers Report - ' . $start_date . ' to ' . $end_date . '</h2>';
+            echo '<h2>Top Suppliers Report - ' . $period_html . '</h2>';
             echo '<table border="1">';
             echo '<tr style="background-color: #FF9800; color: white; font-weight: bold;">';
             echo '<th>Supplier Name</th><th>Email</th><th>Products Count</th><th>Items Sold</th><th>Total Revenue</th>';
             echo '</tr>';
-            
-            // Multi-table JOIN with role-based filtering and aggregation
-            $stmt = $pdo->prepare("
-                SELECT 
-                    u.username as supplier_name,
-                    u.email,
-                    COUNT(DISTINCT p.id) as products_count,
-                    SUM(oi.quantity) as total_items_sold,
-                    SUM(oi.quantity * oi.price) as total_revenue
-                FROM users u
-                JOIN products p ON u.id = p.supplier_id
-                JOIN order_items oi ON p.id = oi.product_id
-                JOIN orders o ON oi.order_id = o.id
-                WHERE u.role = 'supplier'
-                AND o.created_at BETWEEN ? AND ?
-                AND o.status = 'completed'
-                GROUP BY u.id
-                ORDER BY total_revenue DESC
-            ");
-            $stmt->execute([$start_date, $end_date]);
-            
-            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+
+            // Each supplier's own items in delivered orders of the period
+            foreach (report_top_suppliers($pdo, $start_date, $end_date) as $row) {
                 echo '<tr>';
                 echo '<td>' . htmlspecialchars($row['supplier_name']) . '</td>';
-                echo '<td>' . htmlspecialchars($row['email']) . '</td>';
+                // ?? '' because the email column can be NULL (PHP 8.1+ "Deprecated" warning)
+                echo '<td>' . htmlspecialchars($row['email'] ?? '') . '</td>';
                 echo '<td>' . $row['products_count'] . '</td>';
                 echo '<td>' . $row['total_items_sold'] . '</td>';
                 echo '<td>₹' . number_format($row['total_revenue'], 2) . '</td>';
@@ -145,34 +104,18 @@ try {
 
         case 'buyers':
             // Customer analytics with spending patterns
-            echo '<h2>Top Buyers Report - ' . $start_date . ' to ' . $end_date . '</h2>';
+            echo '<h2>Top Buyers Report - ' . $period_html . '</h2>';
             echo '<table border="1">';
             echo '<tr style="background-color: #9C27B0; color: white; font-weight: bold;">';
             echo '<th>Buyer Name</th><th>Email</th><th>Orders Count</th><th>Total Spent</th><th>Average Order Value</th>';
             echo '</tr>';
-            
-            // Statistical analysis using COUNT, SUM, and AVG aggregate functions
-            $stmt = $pdo->prepare("
-                SELECT 
-                    u.username as buyer_name,
-                    u.email,
-                    COUNT(DISTINCT o.id) as orders_count,
-                    SUM(o.total_amount) as total_spent,
-                    AVG(o.total_amount) as avg_order_value
-                FROM users u
-                JOIN orders o ON u.id = o.user_id
-                WHERE u.role = 'buyer'
-                AND o.created_at BETWEEN ? AND ?
-                AND o.status = 'completed'
-                GROUP BY u.id
-                ORDER BY total_spent DESC
-            ");
-            $stmt->execute([$start_date, $end_date]);
-            
-            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+
+            // Delivered orders only
+            foreach (report_top_buyers($pdo, $start_date, $end_date) as $row) {
                 echo '<tr>';
                 echo '<td>' . htmlspecialchars($row['buyer_name']) . '</td>';
-                echo '<td>' . htmlspecialchars($row['email']) . '</td>';
+                // ?? '' because the email column can be NULL (PHP 8.1+ "Deprecated" warning)
+                echo '<td>' . htmlspecialchars($row['email'] ?? '') . '</td>';
                 echo '<td>' . $row['orders_count'] . '</td>';
                 echo '<td>₹' . number_format($row['total_spent'], 2) . '</td>';
                 echo '<td>₹' . number_format($row['avg_order_value'], 2) . '</td>';
@@ -183,36 +126,19 @@ try {
 
         case 'orders':
             // Comprehensive order listing with customer details
-            echo '<h2>Orders Report - ' . $start_date . ' to ' . $end_date . '</h2>';
+            echo '<h2>Orders Report - ' . $period_html . '</h2>';
             echo '<table border="1">';
             echo '<tr style="background-color: #607D8B; color: white; font-weight: bold;">';
             echo '<th>Order ID</th><th>Customer</th><th>Date</th><th>Status</th><th>Total Amount</th><th>Items Count</th>';
             echo '</tr>';
-            
-            // LEFT JOIN to include orders even without items, with GROUP BY aggregation
-            $stmt = $pdo->prepare("
-                SELECT 
-                    o.id,
-                    u.username as customer_name,
-                    o.created_at,
-                    o.status,
-                    o.total_amount,
-                    COUNT(oi.id) as items_count
-                FROM orders o
-                JOIN users u ON o.user_id = u.id
-                LEFT JOIN order_items oi ON o.id = oi.order_id
-                WHERE o.created_at BETWEEN ? AND ?
-                GROUP BY o.id
-                ORDER BY o.created_at DESC
-            ");
-            $stmt->execute([$start_date, $end_date]);
-            
-            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+
+            foreach (report_orders($pdo, $start_date, $end_date) as $row) {
                 echo '<tr>';
                 echo '<td>#' . $row['id'] . '</td>';
                 echo '<td>' . htmlspecialchars($row['customer_name']) . '</td>';
                 echo '<td>' . date('Y-m-d H:i', strtotime($row['created_at'])) . '</td>';
-                echo '<td>' . ucfirst($row['status']) . '</td>';
+                // ?? '' because the status column can be NULL
+                echo '<td>' . ucfirst($row['status'] ?? '') . '</td>';
                 echo '<td>₹' . number_format($row['total_amount'], 2) . '</td>';
                 echo '<td>' . $row['items_count'] . '</td>';
                 echo '</tr>';
@@ -222,59 +148,36 @@ try {
 
         default:
             // Default case for comprehensive business summary
-            echo '<h2>Summary Report - ' . $start_date . ' to ' . $end_date . '</h2>';
-            
-            // Business metrics calculation with multiple aggregate functions
-            $summary_stmt = $pdo->prepare("
-                SELECT 
-                    COUNT(DISTINCT o.id) as total_orders,
-                    SUM(o.total_amount) as total_revenue,
-                    AVG(o.total_amount) as avg_order_value,
-                    COUNT(DISTINCT o.user_id) as unique_customers,
-                    SUM(oi.quantity) as total_items_sold
-                FROM orders o
-                JOIN order_items oi ON o.id = oi.order_id
-                WHERE o.created_at BETWEEN ? AND ?
-                AND o.status = 'completed'
-            ");
-            $summary_stmt->execute([$start_date, $end_date]);
-            // Associative array from database result
-            $summary = $summary_stmt->fetch(PDO::FETCH_ASSOC);
-            
+            echo '<h2>Summary Report - ' . $period_html . '</h2>';
+
+            // Same summary as reports.php (one row per order, so nothing is counted twice)
+            $summary = report_summary($pdo, $start_date, $end_date);
+
             echo '<h3>Summary Statistics</h3>';
             echo '<table border="1">';
             echo '<tr style="background-color: #4CAF50; color: white; font-weight: bold;">';
             echo '<th>Metric</th><th>Value</th>';
             echo '</tr>';
             echo '<tr><td>Total Orders</td><td>' . number_format($summary['total_orders']) . '</td></tr>';
-            echo '<tr><td>Total Revenue</td><td>₹' . number_format($summary['total_revenue'], 2) . '</td></tr>';
-            echo '<tr><td>Average Order Value</td><td>₹' . number_format($summary['avg_order_value'], 2) . '</td></tr>';
+            echo '<tr><td>Delivered Orders</td><td>' . number_format($summary['completed_orders']) . '</td></tr>';
+            echo '<tr><td>Total Revenue (delivered orders)</td><td>₹' . number_format($summary['total_revenue'], 2) . '</td></tr>';
+            echo '<tr><td>Sales Booked (all except cancelled)</td><td>₹' . number_format($summary['sales_booked'], 2) . '</td></tr>';
+            echo '<tr><td>Average Order Value (delivered orders)</td><td>₹' . number_format($summary['avg_order_value'], 2) . '</td></tr>';
             echo '<tr><td>Unique Customers</td><td>' . number_format($summary['unique_customers']) . '</td></tr>';
-            echo '<tr><td>Total Items Sold</td><td>' . number_format($summary['total_items_sold']) . '</td></tr>';
+            echo '<tr><td>Total Items Sold (delivered orders)</td><td>' . number_format($summary['total_items_sold']) . '</td></tr>';
             echo '</table>';
-            
+
             echo '<br><h3>Order Status Distribution</h3>';
             echo '<table border="1">';
             echo '<tr style="background-color: #2196F3; color: white; font-weight: bold;">';
-            echo '<th>Status</th><th>Count</th><th>Revenue</th>';
+            // Order value per status; only the Completed row is revenue
+            echo '<th>Status</th><th>Count</th><th>Order Value</th>';
             echo '</tr>';
-            
-            // Status-based grouping for order distribution analysis
-            $status_stmt = $pdo->prepare("
-                SELECT 
-                    status,
-                    COUNT(*) as count,
-                    SUM(total_amount) as revenue
-                FROM orders 
-                WHERE created_at BETWEEN ? AND ?
-                GROUP BY status
-                ORDER BY count DESC
-            ");
-            $status_stmt->execute([$start_date, $end_date]);
-            
-            while ($row = $status_stmt->fetch(PDO::FETCH_ASSOC)) {
+
+            foreach (report_status_breakdown($pdo, $start_date, $end_date) as $row) {
                 echo '<tr>';
-                echo '<td>' . ucfirst($row['status']) . '</td>';
+                // ?? '' because the status column can be NULL
+                echo '<td>' . htmlspecialchars(ucfirst($row['status'] ?? '')) . '</td>';
                 echo '<td>' . $row['count'] . '</td>';
                 echo '<td>₹' . number_format($row['revenue'], 2) . '</td>';
                 echo '</tr>';

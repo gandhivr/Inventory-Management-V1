@@ -3,6 +3,10 @@
  * Email Debug Script - Shows detailed error messages
  */
 
+// Developer page: it tries a real SMTP login, so only logged-in admins may open it
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 error_reporting(E_ALL);
 ini_set('display_errors', 1);
 
@@ -21,14 +25,17 @@ if (file_exists('config/email-smtp.php')) {
     preg_match("/define\('SMTP_HOST',\s*'([^']+)'\)/", $config_content, $host);
     preg_match("/define\('SMTP_PORT',\s*(\d+)\)/", $config_content, $port);
     preg_match("/define\('SMTP_USERNAME',\s*'([^']+)'\)/", $config_content, $username);
-    preg_match("/define\('SMTP_PASSWORD',\s*'([^']+)'\)/", $config_content, $password);
+    // The password is no longer hard-coded: config/email-smtp.php now reads it with
+    // getenv('SMTP_PASSWORD') ?: '...', so match the text after "?:" as well
+    preg_match("/define\('SMTP_PASSWORD',\s*(?:getenv\('SMTP_PASSWORD'\)\s*\?:\s*)?'([^']+)'\)/", $config_content, $password);
     preg_match("/define\('SMTP_FROM_EMAIL',\s*'([^']+)'\)/", $config_content, $from);
     
     define('SMTP_HOST', $host[1] ?? 'smtp.gmail.com');
     define('SMTP_PORT', $port[1] ?? 587);
     define('SMTP_USERNAME', $username[1] ?? '');
     define('SMTP_FROM_EMAIL', $from[1] ?? '');
-    define('SMTP_PASSWORD', $password[1] ?? '');
+    // Same order as config/email-smtp.php: environment variable first, then the value in the file
+    define('SMTP_PASSWORD', getenv('SMTP_PASSWORD') ?: ($password[1] ?? ''));
 } else {
     die("Config file not found!");
 }

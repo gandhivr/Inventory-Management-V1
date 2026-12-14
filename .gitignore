@@ -13,3 +13,6 @@ desktop.ini
 # IDE files
 .vscode/
 .idea/
+
+# Optional local AI API keys (never commit secrets)
+config/ai-secrets.php

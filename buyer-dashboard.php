@@ -1,289 +1,246 @@
 <?php
+/**
+ * Buyer dashboard ("My account" home)
+ * - Delivery address reminder (or the saved address with an Edit link)
+ * - Tiles: orders, active orders, wishlist, cart
+ * - Recent orders with their status, the cart, items waiting for a review
+ * - "Recommended for you": products from the categories the buyer ordered or saved
+ */
 session_start();
 require_once 'config/database.php';
+require_once 'includes/address-helpers.php';
+require_once 'includes/store.php';
+require_once 'includes/orders.php';
 
-// Check if user is logged in and is a buyer
-if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'buyer') {
+if (!isset($_SESSION['user_id']) || ($_SESSION['role'] ?? '') !== 'buyer') {
     header('Location: login.php');
     exit();
 }
 
-$user_id = $_SESSION['user_id'];
+$user_id = (int) $_SESSION['user_id'];
+$role = 'buyer';
+store_wishlist_ids($pdo, $user_id);
 
-// Get buyer statistics
+$first_name = (string) ($_SESSION['username'] ?? 'there');
+$buyer_profile = ['address' => '', 'phone' => ''];
+$stats = ['orders' => 0, 'active' => 0, 'wishlist' => 0, 'cart' => 0, 'spent' => 0.0];
+$recent_orders = [];
+$cart_lines = [];
+$to_review = [];
+$recommended = [];
+
 try {
-    // Count items in cart
-    $stmt = $pdo->prepare("SELECT COUNT(*) FROM cart WHERE user_id = ?");
+    $stmt = $pdo->prepare('SELECT name, username FROM users WHERE id = ?');
     $stmt->execute([$user_id]);
-    $cart_items_count = $stmt->fetchColumn();
+    $me = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($me) {
+        $parts = preg_split('/\s+/', trim((string) $me['name']), -1, PREG_SPLIT_NO_EMPTY);
+        $first_name = $parts ? $parts[0] : $me['username'];
+    }
+    $buyer_profile = getBuyerProfile($pdo, $user_id);
 
-    // Count total orders
-    $stmt = $pdo->prepare("SELECT COUNT(*) FROM orders WHERE user_id = ?");
+    $stmt = $pdo->prepare("SELECT COUNT(*) AS orders,
+                                  COALESCE(SUM(status IN ('pending', 'processing', 'shipped') OR status IS NULL OR status = ''), 0) AS active,
+                                  COALESCE(SUM(CASE WHEN status = 'completed' THEN total_amount END), 0) AS spent
+                           FROM orders WHERE user_id = ?");
     $stmt->execute([$user_id]);
-    $total_orders = $stmt->fetchColumn();
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    $stats['orders'] = (int) $row['orders'];
+    $stats['active'] = (int) $row['active'];
+    $stats['spent'] = (float) $row['spent'];
 
-    // Total spent
-    $stmt = $pdo->prepare("SELECT SUM(total_amount) FROM orders WHERE user_id = ? AND status = 'completed'");
-    $stmt->execute([$user_id]);
-    $total_spent = $stmt->fetchColumn() ?: 0;
+    try {
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM wishlist WHERE user_id = ?');
+        $stmt->execute([$user_id]);
+        $stats['wishlist'] = (int) $stmt->fetchColumn();
+    } catch (PDOException $e) {
+        $stats['wishlist'] = 0;
+    }
 
-    // Recent orders
-    $stmt = $pdo->prepare("
-        SELECT o.id, o.total_amount, o.status, o.created_at,
-               COUNT(oi.id) as item_count
-        FROM orders o 
-        LEFT JOIN order_items oi ON o.id = oi.order_id
-        WHERE o.user_id = ? 
-        GROUP BY o.id
-        ORDER BY o.created_at DESC 
-        LIMIT 5
-    ");
+    $cart_all = order_cart_items($pdo, $user_id);
+    $stats['cart'] = array_sum(array_map('intval', array_column($cart_all, 'quantity')));
+    $cart_lines = array_slice($cart_all, 0, 4);
+    $cart_total = 0.0;
+    $cart_problem = false;
+    foreach ($cart_all as $it) {
+        $cart_total += $it['problem'] === null ? $it['line_total'] : 0;
+        $cart_problem = $cart_problem || $it['problem'] !== null;
+    }
+
+    $stmt = $pdo->prepare("SELECT o.id, o.total_amount, o.status, o.created_at,
+                                  (SELECT COALESCE(SUM(oi.quantity), 0) FROM order_items oi WHERE oi.order_id = o.id) AS units,
+                                  (SELECT p.image FROM order_items oi JOIN products p ON p.id = oi.product_id
+                                   WHERE oi.order_id = o.id ORDER BY oi.id LIMIT 1) AS image
+                           FROM orders o WHERE o.user_id = ?
+                           ORDER BY o.created_at DESC, o.id DESC LIMIT 5");
     $stmt->execute([$user_id]);
     $recent_orders = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-    // Cart items with product details
-    $stmt = $pdo->prepare("
-        SELECT c.quantity, p.name, p.price, p.image
-        FROM cart c 
-        JOIN products p ON c.product_id = p.id 
-        WHERE c.user_id = ?
-        ORDER BY c.created_at DESC
-        LIMIT 5
-    ");
-    $stmt->execute([$user_id]);
-    $cart_preview = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    // Delivered products the buyer hasn't reviewed yet
+    try {
+        $stmt = $pdo->prepare("SELECT p.id, p.name, p.image, MAX(o.created_at) AS bought
+                               FROM orders o
+                               JOIN order_items oi ON oi.order_id = o.id
+                               JOIN products p ON p.id = oi.product_id
+                               WHERE o.user_id = ? AND o.status = 'completed' AND COALESCE(p.is_deleted, 0) = 0
+                                 AND NOT EXISTS (SELECT 1 FROM product_reviews r WHERE r.user_id = o.user_id AND r.product_id = p.id)
+                               GROUP BY p.id, p.name, p.image
+                               ORDER BY bought DESC LIMIT 4");
+        $stmt->execute([$user_id]);
+        $to_review = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    } catch (PDOException $e) {
+        $to_review = [];
+    }
 
-    // Featured/New products
-    $stmt = $pdo->query("
-        SELECT p.*, u.username as supplier_name 
-        FROM products p 
-        LEFT JOIN users u ON p.supplier_id = u.id 
-        WHERE p.stock_quantity > 0
-        ORDER BY p.created_at DESC 
-        LIMIT 6
-    ");
-    $featured_products = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
+    // Recommended: same categories as what the buyer ordered or saved, not already bought
+    $stmt = $pdo->prepare("SELECT DISTINCT p.category_id FROM products p
+                           WHERE p.category_id IS NOT NULL AND (
+                               p.id IN (SELECT oi.product_id FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.user_id = ?)
+                               OR p.id IN (SELECT w.product_id FROM wishlist w WHERE w.user_id = ?))");
+    $stmt->execute([$user_id, $user_id]);
+    $cats = array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    $where = STORE_VISIBLE_SQL . ' AND p.stock_quantity > 0
+              AND p.id NOT IN (SELECT oi.product_id FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.user_id = ' . $user_id . ')';
+    if ($cats) {
+        $recommended = $pdo->query(store_product_sql() . " WHERE $where AND p.category_id IN (" . implode(',', $cats) . ")
+                                   ORDER BY review_count DESC, p.created_at DESC, p.id DESC LIMIT 4")->fetchAll(PDO::FETCH_ASSOC);
+    }
+    if (count($recommended) < 4) {
+        $have = array_map('intval', array_column($recommended, 'id'));
+        $more = $pdo->query(store_product_sql() . " WHERE $where" . ($have ? ' AND p.id NOT IN (' . implode(',', $have) . ')' : '') . "
+                            ORDER BY p.created_at DESC, p.id DESC LIMIT " . (4 - count($recommended)))->fetchAll(PDO::FETCH_ASSOC);
+        $recommended = array_merge($recommended, $more);
+    }
 } catch (PDOException $e) {
-    $cart_items_count = 0;
-    $total_orders = 0;
-    $total_spent = 0;
-    $recent_orders = [];
-    $cart_preview = [];
-    $featured_products = [];
+    error_log('buyer-dashboard: ' . $e->getMessage());
 }
+
+$footer_categories = store_categories($pdo);
+$has_address = ($buyer_profile['address'] !== '' && $buyer_profile['phone'] !== '');
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Buyer Dashboard - Inventory Management System</title>
-    <!-- Font Awesome for icons -->
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="css/base.css">
-    <link rel="stylesheet" href="css/unified-dashboard.css">
-    <link rel="stylesheet" href="css/image-lightbox.css">
-    <style>
-        /* CRITICAL FIX: Force input field visibility */
-        input[type="number"] {
-            background: rgba(0, 242, 254, 0.2) !important;
-            border: 2px solid #00f2fe !important;
-            color: #ffffff !important;
-            font-weight: 700 !important;
-            font-size: 1.1rem !important;
-            text-align: center !important;
-            padding: 0.5rem !important;
-            border-radius: 8px !important;
-            text-shadow: 0 0 10px rgba(255, 255, 255, 0.8) !important;
-            box-shadow: 0 0 15px rgba(0, 242, 254, 0.3) !important;
-        }
-        
-        input[type="number"]:focus {
-            background: rgba(0, 242, 254, 0.3) !important;
-            border-color: #00f2fe !important;
-            color: #ffffff !important;
-            text-shadow: 0 0 15px rgba(255, 255, 255, 1) !important;
-            box-shadow: 0 0 25px rgba(0, 242, 254, 0.6) !important;
-            outline: none !important;
-        }
-        
-        .product-actions input[type="number"] {
-            width: 80px !important;
-            background: rgba(57, 255, 20, 0.2) !important;
-            border: 2px solid #39ff14 !important;
-            color: #ffffff !important;
-            font-weight: 800 !important;
-            text-shadow: 0 0 10px rgba(255, 255, 255, 0.9) !important;
-        }
-        
-        .product-actions input[type="number"]:focus {
-            background: rgba(57, 255, 20, 0.3) !important;
-            border-color: #39ff14 !important;
-            box-shadow: 0 0 25px rgba(57, 255, 20, 0.6) !important;
-            text-shadow: 0 0 15px rgba(255, 255, 255, 1) !important;
-        }
-    </style>
+    <title>My account - ProStock</title>
+    <?php store_head_assets(); ?>
 </head>
-<body>
-    <div class="container">
-        <header>
-            <h1>Inventory Management System</h1>
-            <nav>
-                <a href="index.php">Home</a>
-                <a href="product-list.php">Browse Products</a>
-                <a href="cart.php">My Cart (<?php echo $cart_items_count; ?>)</a>
-                <a href="buyer-orders.php">My Orders</a>
-                <span>Welcome, <?php echo htmlspecialchars($_SESSION['username']); ?> (Buyer)</span>
-                <a href="logout.php">Logout</a>
-            </nav>
-        </header>
+<body class="st-page">
+    <a class="st-skip" href="#main">Skip to content</a>
+    <?php include 'includes/navbar.php'; ?>
 
-        <main>
-            <h2>Buyer Dashboard</h2>
-
-            <!-- Statistics Cards -->
-            <div class="stats-grid">
-                <div class="stat-card">
-                    <h3>Cart Items</h3>
-                    <div class="stat-value"><?php echo $cart_items_count; ?></div>
-                    <a href="cart.php" class="btn btn-primary">View Cart</a>
+    <main id="main" class="st-main">
+        <div class="st-container">
+            <div class="st-page-head">
+                <div>
+                    <h1>Hi, <?php echo store_e($first_name); ?></h1>
+                    <p>Your orders, saved products and cart in one place<?php if ($stats['spent'] > 0): ?> &middot; <?php echo store_money($stats['spent']); ?> spent on delivered orders<?php endif; ?></p>
                 </div>
-
-                <div class="stat-card">
-                    <h3>Total Orders</h3>
-                    <div class="stat-value"><?php echo $total_orders; ?></div>
-                    <a href="buyer-orders.php" class="btn btn-primary">View Orders</a>
-                </div>
-
-                <div class="stat-card">
-                    <h3>Total Spent</h3>
-                    <div class="stat-value">₹<?php echo number_format($total_spent, 2); ?></div>
-                </div>
+                <a href="product-list.php" class="st-btn st-btn-primary"><i class="fas fa-store"></i> Shop now</a>
             </div>
 
-            <div class="dashboard-grid">
-                <!-- Recent Orders -->
-                <div class="dashboard-card">
-                    <h3>Recent Orders</h3>
-                    <?php if (empty($recent_orders)): ?>
-                        <div class="empty-state">
-                            <p>No orders found.</p>
-                            <a href="product-list.php" class="btn btn-primary">Start Shopping</a>
-                        </div>
-                    <?php else: ?>
-                        <div class="scrollable-content">
-                            <?php foreach ($recent_orders as $order): ?>
-                                <div class="order-item">
-                                    <div class="order-info">
-                                        <strong>Order #<?php echo $order['id']; ?></strong>
-                                        <p><?php echo $order['item_count']; ?> items - <?php echo date('M j, Y', strtotime($order['created_at'])); ?></p>
-                                    </div>
-                                    <div class="order-amount">
-                                        <strong>₹<?php echo number_format($order['total_amount'], 2); ?></strong>
-                                        <p>
-                                            <span class="status-badge status-<?php echo $order['status']; ?>">
-                                                <?php echo ucfirst($order['status']); ?>
-                                            </span>
-                                        </p>
-                                    </div>
-                                </div>
-                            <?php endforeach; ?>
-                        </div>
-                        <a href="buyer-orders.php" class="btn btn-primary" style="margin-top: 1rem;">View All Orders</a>
-                    <?php endif; ?>
-                </div>
+            <?php store_flash(); ?>
 
-                <!-- Cart Preview -->
-                <div class="dashboard-card">
-                    <h3>Cart Preview</h3>
-                    <?php if (empty($cart_preview)): ?>
-                        <div class="empty-state">
-                            <p>Your cart is empty.</p>
-                            <a href="product-list.php" class="btn btn-primary">Browse Products</a>
-                        </div>
-                    <?php else: ?>
-                        <div class="scrollable-content">
-                            <?php foreach ($cart_preview as $item): ?>
-                                <div class="cart-item">
-                                    <?php if ($item['image']): ?>
-                                        <img src="<?php echo htmlspecialchars($item['image']); ?>" alt="Product">
-                                    <?php else: ?>
-                                        <div class="cart-item-placeholder">
-                                            <span>No Image</span>
-                                        </div>
-                                    <?php endif; ?>
-                                    <div class="cart-item-info">
-                                        <strong><?php echo htmlspecialchars($item['name']); ?></strong>
-                                        <p>Qty: <?php echo $item['quantity']; ?> × ₹<?php echo number_format($item['price'], 2); ?></p>
-                                    </div>
-                                </div>
-                            <?php endforeach; ?>
-                        </div>
-                        <div style="margin-top: 1rem; display: flex; gap: 0.5rem;">
-                            <a href="cart.php" class="btn btn-outline">View Full Cart</a>
-                            <a href="checkout.php" class="btn btn-success">Checkout</a>
-                        </div>
-                    <?php endif; ?>
+            <?php if (!$has_address): ?>
+                <div class="st-alert st-alert-warn">
+                    <i class="fas fa-location-dot"></i>
+                    <span><strong>Add your delivery address.</strong> Save your address and phone number once and checkout fills them in for you.</span>
+                    <a href="buyer-profile.php" class="st-alert-link">Add address <i class="fas fa-arrow-right"></i></a>
                 </div>
+            <?php else: ?>
+                <div class="st-alert st-alert-success">
+                    <i class="fas fa-location-dot"></i>
+                    <span><strong>Delivering to:</strong> <?php echo store_e(preg_replace('/\s+/', ' ', $buyer_profile['address'])); ?> &middot; <?php echo store_e($buyer_profile['phone']); ?></span>
+                    <a href="buyer-profile.php" class="st-alert-link">Edit <i class="fas fa-pen"></i></a>
+                </div>
+            <?php endif; ?>
+
+            <div class="bd-stats">
+                <a class="bd-stat" href="buyer-orders.php"><i class="fas fa-receipt tone-1"></i><div><strong><?php echo $stats['orders']; ?></strong><span>Orders</span></div></a>
+                <a class="bd-stat" href="buyer-orders.php?tab=active"><i class="fas fa-truck-fast tone-3"></i><div><strong><?php echo $stats['active']; ?></strong><span>Active orders</span></div></a>
+                <a class="bd-stat" href="wishlist.php"><i class="fas fa-heart tone-2"></i><div><strong><?php echo $stats['wishlist']; ?></strong><span>Saved</span></div></a>
+                <a class="bd-stat" href="cart.php"><i class="fas fa-cart-shopping tone-4"></i><div><strong><?php echo $stats['cart']; ?></strong><span>In cart</span></div></a>
             </div>
 
-            <!-- Featured Products -->
-            <div class="dashboard-card">
-                <h3>New Products</h3>
-                <?php if (empty($featured_products)): ?>
-                    <div class="empty-state">
-                        <p>No products available.</p>
-                    </div>
-                <?php else: ?>
-                    <div class="product-grid">
-                        <?php foreach ($featured_products as $product): ?>
-                            <div class="product-card">
-                                <?php if ($product['image']): ?>
-                                    <img src="<?php echo htmlspecialchars($product['image']); ?>" alt="<?php echo htmlspecialchars($product['name']); ?>">
-                                <?php else: ?>
-                                    <div class="product-card-placeholder">
-                                        <span>No Image</span>
-                                    </div>
-                                <?php endif; ?>
-                                
-                                <div class="product-card-content">
-                                    <h4><?php echo htmlspecialchars($product['name']); ?></h4>
-                                    <div class="product-price">₹<?php echo number_format($product['price'], 2); ?></div>
-                                    <div class="product-stock">Stock: <?php echo $product['stock_quantity']; ?></div>
-                                    
-                                    <?php if ($product['stock_quantity'] > 0): ?>
-                                        <form action="add-to-cart.php" method="POST" class="product-actions">
-                                            <input type="hidden" name="product_id" value="<?php echo $product['id']; ?>">
-                                            <input type="number" name="quantity" value="1" min="1" max="<?php echo $product['stock_quantity']; ?>">
-                                            <button type="submit" class="btn btn-success btn-sm">Add to Cart</button>
-                                        </form>
-                                    <?php else: ?>
-                                        <div class="out-of-stock">Out of Stock</div>
-                                    <?php endif; ?>
+            <div class="bd-grid">
+                <section class="st-card" aria-labelledby="recentTitle">
+                    <h2 id="recentTitle"><i class="fas fa-receipt"></i> Recent orders</h2>
+                    <?php if (!$recent_orders): ?>
+                        <p class="bd-empty">No orders yet. When you order, you can follow every step here.</p>
+                        <a href="product-list.php" class="st-btn st-btn-outline st-btn-sm">Start shopping</a>
+                    <?php else: ?>
+                        <?php foreach ($recent_orders as $o): $img = store_image($o['image'], true); ?>
+                            <div class="bd-order">
+                                <span class="od-thumb"><?php if ($img): ?><img src="<?php echo store_e($img); ?>" alt="" loading="lazy" width="480" height="360"><?php else: ?><i class="fas fa-box-open"></i><?php endif; ?></span>
+                                <div class="bd-order-main">
+                                    <strong><a href="order-details.php?id=<?php echo (int) $o['id']; ?>" style="color:inherit;text-decoration:none">Order #<?php echo (int) $o['id']; ?></a></strong>
+                                    <small><?php echo date('j M Y', strtotime($o['created_at'])); ?> &middot; <?php echo (int) $o['units']; ?> <?php echo (int) $o['units'] === 1 ? 'item' : 'items'; ?></small>
                                 </div>
+                                <?php echo order_status_badge($o['status'] ?: 'pending'); ?>
+                                <span class="bd-order-amt"><?php echo store_money($o['total_amount']); ?></span>
                             </div>
                         <?php endforeach; ?>
-                    </div>
-                    <div style="text-align: center; margin-top: 1.5rem;">
-                        <a href="product-list.php" class="btn btn-primary">View All Products</a>
-                    </div>
-                <?php endif; ?>
-            </div>
+                        <a href="buyer-orders.php" class="st-more" style="display:inline-block;margin-top:.6rem">All orders <i class="fas fa-arrow-right"></i></a>
+                    <?php endif; ?>
+                </section>
 
-            <!-- Quick Actions -->
-            <div class="quick-actions">
-                <h3>Quick Actions</h3>
-                <div class="quick-actions-grid">
-                    <a href="product-list.php" class="btn btn-primary">Browse Products</a>
-                    <a href="cart.php" class="btn btn-outline">View Cart</a>
-                    <a href="buyer-orders.php" class="btn btn-outline">Order History</a>
-                    <a href="buyer-profile.php" class="btn btn-outline">My Profile</a>
+                <div>
+                    <section class="st-card" aria-labelledby="cartTitle">
+                        <h2 id="cartTitle"><i class="fas fa-cart-shopping"></i> In your cart</h2>
+                        <?php if (!$cart_lines): ?>
+                            <p class="bd-empty">Your cart is empty.</p>
+                            <a href="product-list.php" class="st-btn st-btn-outline st-btn-sm">Browse products</a>
+                        <?php else: ?>
+                            <?php foreach ($cart_lines as $it): $img = store_image($it['image'], true); ?>
+                                <div class="bd-cart-line">
+                                    <span class="co-thumb"><?php if ($img): ?><img src="<?php echo store_e($img); ?>" alt="" loading="lazy" width="480" height="360"><?php else: ?><i class="fas fa-box-open"></i><?php endif; ?></span>
+                                    <div style="min-width:0">
+                                        <div style="font-weight:600;font-size:.9rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><?php echo store_e($it['name']); ?></div>
+                                        <small style="color:#64748b"><?php echo (int) $it['quantity']; ?> &times; <?php echo store_money($it['price']); ?><?php echo $it['problem'] ? ' &middot; needs attention' : ''; ?></small>
+                                    </div>
+                                    <strong style="white-space:nowrap"><?php echo store_money($it['line_total']); ?></strong>
+                                </div>
+                            <?php endforeach; ?>
+                            <div class="ct-row total"><span>Total</span><span><?php echo store_money($cart_total ?? 0); ?></span></div>
+                            <a href="<?php echo !empty($cart_problem) ? 'cart.php' : 'checkout.php'; ?>" class="st-btn st-btn-primary st-btn-block" style="margin-top:.75rem">
+                                <?php echo !empty($cart_problem) ? '<i class="fas fa-cart-shopping"></i> Review cart' : '<i class="fas fa-lock"></i> Checkout'; ?>
+                            </a>
+                        <?php endif; ?>
+                    </section>
+
+                    <?php if ($to_review): ?>
+                        <section class="st-card" aria-labelledby="reviewTitle">
+                            <h2 id="reviewTitle"><i class="fas fa-star" style="color:#f59e0b"></i> Review your purchases</h2>
+                            <?php foreach ($to_review as $p): $img = store_image($p['image'], true); ?>
+                                <div class="bd-cart-line">
+                                    <span class="co-thumb"><?php if ($img): ?><img src="<?php echo store_e($img); ?>" alt="" loading="lazy" width="480" height="360"><?php else: ?><i class="fas fa-box-open"></i><?php endif; ?></span>
+                                    <div style="font-weight:600;font-size:.9rem;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><?php echo store_e($p['name']); ?></div>
+                                    <a href="product.php?id=<?php echo (int) $p['id']; ?>#review-form" class="st-btn st-btn-outline st-btn-sm">Review</a>
+                                </div>
+                            <?php endforeach; ?>
+                        </section>
+                    <?php endif; ?>
                 </div>
             </div>
-        </main>
-    </div>
-    <script src="js/script.js"></script>
-    <script src="js/image-lightbox.js"></script>
+
+            <?php if ($recommended): ?>
+                <section class="st-section" aria-labelledby="recoTitle">
+                    <div class="st-section-head">
+                        <div>
+                            <h2 id="recoTitle">Recommended for you</h2>
+                            <p>Based on what you ordered and saved</p>
+                        </div>
+                        <a class="st-more" href="product-list.php">See all <i class="fas fa-arrow-right"></i></a>
+                    </div>
+                    <div class="st-grid">
+                        <?php foreach ($recommended as $p) { store_product_card($p, $role, $user_id, 'buyer-dashboard.php'); } ?>
+                    </div>
+                </section>
+            <?php endif; ?>
+        </div>
+    </main>
+
+    <?php include 'includes/footer.php'; ?>
 </body>
 </html>

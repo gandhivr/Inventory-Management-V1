@@ -4,6 +4,8 @@ session_start();
 
 // Include database connection
 require_once 'config/database.php';
+// Shared report queries (same numbers as analytics.php)
+require_once 'includes/report-data.php';
 
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
     // Redirect non-admins to login page
@@ -12,76 +14,21 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
 }
 
 try {
-    // Aggregates completed orders by month
-    // Shows revenue trends over time
-    $monthly_revenue = $pdo->query("
-        SELECT 
-            DATE_FORMAT(created_at, '%Y-%m') as month,
-            COUNT(*) as orders,
-            SUM(total_amount) as revenue
-        FROM orders 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
-        AND status = 'completed'
-        GROUP BY DATE_FORMAT(created_at, '%Y-%m')
-        ORDER BY month ASC
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Revenue = delivered (completed) orders, per month for the last 12 calendar months
+    $monthly_revenue = report_monthly_revenue($pdo, 12);
 
-    // Top Products by Revenue
-    $top_products = $pdo->query("
-        SELECT 
-            p.name,
-            SUM(oi.quantity * oi.price) as revenue,
-            SUM(oi.quantity) as quantity_sold,
-            COUNT(DISTINCT oi.order_id) as orders_count
-        FROM products p
-        JOIN order_items oi ON p.id = oi.product_id
-        JOIN orders o ON oi.order_id = o.id
-        WHERE o.status = 'completed'
-        AND o.created_at >= DATE_SUB(NOW(), INTERVAL 3 MONTH)
-        GROUP BY p.id
-        ORDER BY revenue DESC
-        LIMIT 20
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Top products by revenue from delivered orders in the last 3 months
+    [$three_months_start, $today] = report_last_months($pdo, 3);
+    $top_products = report_top_products($pdo, $three_months_start, $today, 20, 'revenue');
 
-    // Supplier Performance
-    $supplier_performance = $pdo->query("
-        SELECT 
-            u.username as supplier_name,
-            COUNT(DISTINCT p.id) as products_count,
-            COALESCE(SUM(oi.quantity), 0) as items_sold,
-            COALESCE(SUM(oi.quantity * oi.price), 0) as revenue,
-            COUNT(DISTINCT o.id) as orders_received
-        FROM users u
-        LEFT JOIN products p ON u.id = p.supplier_id
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id AND o.status = 'completed'
-        WHERE u.role = 'supplier'
-        GROUP BY u.id
-        ORDER BY revenue DESC
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Supplier revenue of all time (each supplier's own items in delivered orders)
+    $supplier_performance = report_top_suppliers($pdo, null, null);
 
-    // Order Analytics by Status
-    $order_analytics = $pdo->query("
-        SELECT 
-            status,
-            COUNT(*) as count,
-            AVG(total_amount) as avg_amount,
-            SUM(total_amount) as total_revenue
-        FROM orders 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 3 MONTH)
-        GROUP BY status
-        ORDER BY count DESC
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Orders per status in the last 3 months (only the completed row is revenue)
+    $order_analytics = report_status_breakdown($pdo, $three_months_start, $today);
 
-    // Overall Statistics
-    $overall_stats = $pdo->query("
-        SELECT 
-            (SELECT COUNT(*) FROM users WHERE role = 'buyer') as total_buyers,
-            (SELECT COUNT(*) FROM users WHERE role = 'supplier') as total_suppliers,
-            (SELECT COUNT(*) FROM products WHERE is_deleted = 0) as total_products,
-            (SELECT COUNT(*) FROM orders) as total_orders,
-            (SELECT SUM(total_amount) FROM orders WHERE status = 'completed') as total_revenue
-    ")->fetch(PDO::FETCH_ASSOC);
+    // Store-wide totals of all time
+    $overall_stats = report_overall($pdo);
 
     // Set headers for CSV download
     header('Content-Type: text/csv; charset=utf-8');
@@ -105,15 +52,19 @@ try {
     fputcsv($output, ['Total Suppliers', $overall_stats['total_suppliers']]);
     fputcsv($output, ['Total Products', $overall_stats['total_products']]);
     fputcsv($output, ['Total Orders', $overall_stats['total_orders']]);
-    fputcsv($output, ['Total Revenue (₹)', number_format($overall_stats['total_revenue'], 2)]);
+    fputcsv($output, ['Delivered Orders', $overall_stats['completed_orders']]);
+    fputcsv($output, ['Total Revenue (₹, delivered orders)', number_format($overall_stats['total_revenue'], 2)]);
+    fputcsv($output, ['Sales Booked (₹, all except cancelled)', number_format($overall_stats['sales_booked'], 2)]);
     fputcsv($output, []);
-    
+
     // Order Analytics by Status
     fputcsv($output, ['ORDER ANALYTICS BY STATUS (Last 3 Months)']);
-    fputcsv($output, ['Status', 'Count', 'Average Amount (₹)', 'Total Revenue (₹)']);
+    // Order value per status; only the Completed row is revenue
+    fputcsv($output, ['Status', 'Count', 'Average Amount (₹)', 'Total Value (₹)']);
     foreach ($order_analytics as $order) {
         fputcsv($output, [
-            ucfirst($order['status']),
+            // ?? '' because the status column can be NULL
+            ucfirst($order['status'] ?? ''),
             $order['count'],
             number_format($order['avg_amount'], 2),
             number_format($order['total_revenue'], 2)
@@ -122,7 +73,7 @@ try {
     fputcsv($output, []);
     
     // Monthly Revenue Trend
-    fputcsv($output, ['MONTHLY REVENUE TREND (Last 12 Months)']);
+    fputcsv($output, ['MONTHLY REVENUE TREND (Last 12 Months, delivered orders)']);
     fputcsv($output, ['Month', 'Orders', 'Revenue (₹)']);
     foreach ($monthly_revenue as $month) {
         fputcsv($output, [
@@ -148,7 +99,7 @@ try {
     fputcsv($output, []);
     
     // Supplier Performance
-    fputcsv($output, ['SUPPLIER PERFORMANCE']);
+    fputcsv($output, ['SUPPLIER PERFORMANCE (All Time, delivered orders)']);
     fputcsv($output, ['Supplier Name', 'Products', 'Items Sold', 'Revenue (₹)', 'Orders Received']);
     foreach ($supplier_performance as $supplier) {
         fputcsv($output, [
@@ -164,6 +115,6 @@ try {
     exit();
 
 } catch (PDOException $e) {
-    die('Error: ' . $e->getMessage());
+    die('Error: ' . htmlspecialchars($e->getMessage()));
 }
 ?>

@@ -20,6 +20,13 @@ define('SENDGRID_REPLY_TO', 'vrajgandhi06@gmail.com');
  * Send email using SendGrid API
  */
 function sendEmail($to, $subject, $message, $headers = []) {
+    // No key set up (for example a local copy): don't call SendGrid at all.
+    // A call with the placeholder key always fails (HTTP 401) and adds about a second per email.
+    if (SENDGRID_API_KEY === '' || SENDGRID_API_KEY === 'YOUR_SENDGRID_API_KEY_HERE') {
+        error_log("SendGrid: SENDGRID_API_KEY is not set, email to $to skipped");
+        return false;
+    }
+
     // Send via SendGrid API (works on localhost and production)
     try {
         // Prepare SendGrid API request
@@ -53,6 +60,9 @@ function sendEmail($to, $subject, $message, $headers = []) {
         $ch = curl_init('https://api.sendgrid.com/v3/mail/send');
         
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        // Don't let a slow email service hold up checkout for long
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 10);
         curl_setopt($ch, CURLOPT_POST, true);
         curl_setopt($ch, CURLOPT_POSTFIELDS, $json_data);
         curl_setopt($ch, CURLOPT_HTTPHEADER, [
@@ -141,6 +151,8 @@ function sendOrderNotificationToAdmin($order_id, $order_details) {
                         <p><strong>Order ID:</strong> #{$order_id}</p>
                         <p><strong>Buyer:</strong> {$order_details['buyer_name']}</p>
                         <p><strong>Buyer Email:</strong> {$order_details['buyer_email']}</p>
+                        <p><strong>Deliver To:</strong> " . htmlspecialchars($order_details['shipping_name'] ?? $order_details['buyer_name']) . " (" . htmlspecialchars($order_details['shipping_phone'] ?? 'N/A') . ")</p>
+                        <p><strong>Delivery Address:</strong> " . nl2br(htmlspecialchars($order_details['shipping_address'] ?? 'Not specified')) . "</p>
                         <p><strong>Order Date:</strong> " . date('F j, Y g:i A') . "</p>
                     </div>
                     
@@ -242,6 +254,8 @@ function sendOrderNotificationToSupplier($order_id, $supplier_id, $supplier_item
                         <h3>Order Details</h3>
                         <p><strong>Order ID:</strong> #{$order_id}</p>
                         <p><strong>Buyer:</strong> {$order_details['buyer_name']}</p>
+                        <p><strong>Deliver To:</strong> " . htmlspecialchars($order_details['shipping_name'] ?? $order_details['buyer_name']) . " (" . htmlspecialchars($order_details['shipping_phone'] ?? 'N/A') . ")</p>
+                        <p><strong>Delivery Address:</strong> " . nl2br(htmlspecialchars($order_details['shipping_address'] ?? 'Not specified')) . "</p>
                         <p><strong>Order Date:</strong> " . date('F j, Y g:i A') . "</p>
                     </div>
                     
@@ -327,13 +341,14 @@ function sendOrderConfirmationToBuyer($order_id, $order_details) {
             </div>
             <div class='content'>
                 <p>Hello {$order_details['buyer_name']},</p>
-                <p>Your order has been successfully placed and is being processed.</p>
+                <p>Your order has been placed. The seller will confirm it and prepare it for delivery.</p>
                 
                 <div class='order-info'>
                     <h3>Order Details</h3>
                     <p><strong>Order ID:</strong> #{$order_id}</p>
                     <p><strong>Order Date:</strong> " . date('F j, Y g:i A') . "</p>
-                    <p><strong>Status:</strong> Completed</p>
+                    <p><strong>Status:</strong> Pending (waiting for the seller to confirm)</p>
+                    <p><strong>Delivery Address:</strong> " . nl2br(htmlspecialchars($order_details['shipping_address'] ?? 'Not specified')) . "</p>
                 </div>
                 
                 <h3>Order Items</h3>

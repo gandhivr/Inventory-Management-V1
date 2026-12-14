@@ -3,6 +3,16 @@
 session_start();
 // Include database connection for user operations
 require_once 'config/database.php';
+require_once 'includes/thumbnail.php'; // ps_delete_thumbnail()
+require_once 'includes/activity.php'; // activity_log()
+
+/** Username of an account, for the activity log line ('' if it doesn't exist). */
+function du_username(PDO $pdo, $user_id)
+{
+    $stmt = $pdo->prepare("SELECT username FROM users WHERE id = ?");
+    $stmt->execute([(int) $user_id]);
+    return (string) $stmt->fetchColumn();
+}
 
 // Check if user is logged in and has admin privileges
 // Only admin users should be able to delete other users
@@ -36,6 +46,7 @@ if (isset($_GET['soft_delete'])) {
             $checkStmt->execute([$user_id]);
             $currentStatus = $checkStmt->fetchColumn();
             
+            activity_log($pdo, 'user.deactivate', 'user', (int) $user_id, du_username($pdo, $user_id));
             $_SESSION['message'] = "User account deactivated successfully! Status is now: " . $currentStatus;
             $_SESSION['msg_type'] = "warning";
         } else {
@@ -63,6 +74,10 @@ if (isset($_GET['hard_delete'])) {
         exit();
     }
     
+    // Image file paths of this user's products, removed from disk after a successful delete
+    $image_files = [];
+    $hard_deleted = false;
+    
     try {
         // Start transaction to ensure data integrity
         // Need to handle related records in buyer_profile and supplier_profile tables
@@ -75,6 +90,19 @@ if (isset($_GET['hard_delete'])) {
         
         if (!$user) {
             throw new Exception("User not found");
+        }
+        
+        // Collect the image paths of every product owned by this user (soft-deleted ones too)
+        // The foreign key cascade removes these product rows together with the user,
+        // so their image and image_path columns must be read now, before they disappear
+        $stmt = $pdo->prepare("SELECT image, image_path FROM products WHERE supplier_id = ?");
+        $stmt->execute([$user_id]);
+        foreach ($stmt->fetchAll() as $product) {
+            foreach ([$product['image'], $product['image_path']] as $path) {
+                if (!empty($path)) {
+                    $image_files[] = $path;
+                }
+            }
         }
         
         // Delete related profile data based on user role
@@ -91,9 +119,11 @@ if (isset($_GET['hard_delete'])) {
         // Delete the main user record
         $stmt = $pdo->prepare("DELETE FROM users WHERE id = ?");
         $stmt->execute([$user_id]);
-        
+        activity_log($pdo, 'user.delete', 'user', (int) $user_id, $user['username'] . ' (' . $user['role'] . ')');
+
         // Commit the transaction
         $pdo->commit();
+        $hard_deleted = true;
         
         $_SESSION['message'] = "User '{$user['username']}' permanently deleted successfully!";
         $_SESSION['msg_type'] = "success";
@@ -103,6 +133,38 @@ if (isset($_GET['hard_delete'])) {
         $pdo->rollback();
         $_SESSION['message'] = "Error permanently deleting user: " . $e->getMessage();
         $_SESSION['msg_type'] = "danger";
+    }
+    
+    // Remove the deleted products' image files from disk
+    // This runs only after the commit succeeded, so a failed delete never loses images still in use
+    if ($hard_deleted && !empty($image_files)) {
+        $uploads_dir = realpath(__DIR__ . '/uploads/products');
+        foreach (array_unique($image_files) as $path) {
+            // realpath() returns false for missing files, which are simply skipped
+            $real_path = realpath(__DIR__ . '/' . $path);
+            // Safety check: only delete real files inside uploads/products, never anything else
+            if ($uploads_dir === false || $real_path === false || !is_file($real_path)
+                || strpos($real_path, $uploads_dir . DIRECTORY_SEPARATOR) !== 0) {
+                continue;
+            }
+            try {
+                // Keep the file if another remaining product still uses the same image path
+                $stmt = $pdo->prepare("SELECT COUNT(*) FROM products WHERE image = ? OR image_path = ?");
+                $stmt->execute([$path, $path]);
+                if ($stmt->fetchColumn() > 0) {
+                    continue;
+                }
+            } catch (PDOException $e) {
+                // If we cannot check, keeping the file is the safe choice
+                continue;
+            }
+            // @ hides the PHP warning so the redirect below still works; failures are logged instead
+            if (!@unlink($real_path)) {
+                error_log("Could not delete product image: " . $real_path);
+            } else {
+                ps_delete_thumbnail($path); // and the small card-sized copy of it
+            }
+        }
     }
     
     header("Location: manage-users.php");
@@ -115,10 +177,13 @@ if (isset($_GET['restore'])) {
     
     try {
         // Reactivate user by setting status back to 'active'
-        $stmt = $pdo->prepare("UPDATE users SET status = 'active', deleted_at = NULL WHERE id = ? AND status = 'inactive'");
+        // Any non-active status can be restored ('inactive' and the older 'blocked'),
+        // matching the users listed under "View Inactive Users" in manage-users.php
+        $stmt = $pdo->prepare("UPDATE users SET status = 'active', deleted_at = NULL WHERE id = ? AND (status IS NULL OR status <> 'active')");
         $stmt->execute([$user_id]);
         
         if ($stmt->rowCount() > 0) {
+            activity_log($pdo, 'user.restore', 'user', (int) $user_id, du_username($pdo, $user_id));
             $_SESSION['message'] = "User account reactivated successfully!";
             $_SESSION['msg_type'] = "success";
         } else {

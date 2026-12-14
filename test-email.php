@@ -6,10 +6,16 @@
  * IMPORTANT: Delete or restrict access to this file in production!
  */
 
+// Developer page: only logged-in admins may open it.
+// The localhost check below alone is not enough, because behind a hosting proxy
+// REMOTE_ADDR can be 127.0.0.1 for every visitor.
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 require_once 'config/database.php';
 require_once 'config/email.php';
 
-// Security: Only allow access from localhost or specific IPs
+// Security: Only allow access from localhost or specific IPs (extra check, kept as before)
 $allowed_ips = ['127.0.0.1', '::1'];
 if (!in_array($_SERVER['REMOTE_ADDR'], $allowed_ips)) {
     die('Access denied. This script can only be run from localhost.');
@@ -176,20 +182,21 @@ if (!in_array($_SERVER['REMOTE_ADDR'], $allowed_ips)) {
             <?php
             try {
                 // Check admin email
-                $stmt = $pdo->query("SELECT COUNT(*) as count, 
-                    SUM(CASE WHEN email IS NOT NULL AND email != '' THEN 1 ELSE 0 END) as with_email 
+                // COALESCE(SUM(...), 0): SUM over zero rows returns NULL, which would show as a blank cell
+                $stmt = $pdo->query("SELECT COUNT(*) as count,
+                    COALESCE(SUM(CASE WHEN email IS NOT NULL AND email != '' THEN 1 ELSE 0 END), 0) as with_email
                     FROM users WHERE role = 'admin'");
                 $admin_stats = $stmt->fetch();
-                
+
                 // Check supplier emails
-                $stmt = $pdo->query("SELECT COUNT(*) as count, 
-                    SUM(CASE WHEN email IS NOT NULL AND email != '' THEN 1 ELSE 0 END) as with_email 
+                $stmt = $pdo->query("SELECT COUNT(*) as count,
+                    COALESCE(SUM(CASE WHEN email IS NOT NULL AND email != '' THEN 1 ELSE 0 END), 0) as with_email
                     FROM users WHERE role = 'supplier'");
                 $supplier_stats = $stmt->fetch();
-                
+
                 // Check buyer emails
-                $stmt = $pdo->query("SELECT COUNT(*) as count, 
-                    SUM(CASE WHEN email IS NOT NULL AND email != '' THEN 1 ELSE 0 END) as with_email 
+                $stmt = $pdo->query("SELECT COUNT(*) as count,
+                    COALESCE(SUM(CASE WHEN email IS NOT NULL AND email != '' THEN 1 ELSE 0 END), 0) as with_email
                     FROM users WHERE role = 'buyer'");
                 $buyer_stats = $stmt->fetch();
                 

@@ -180,7 +180,9 @@ ob_start();
                         <td><?php echo htmlspecialchars($product['name']); ?></td>
                         <td style="font-size: 11px;">
                             <?php 
-                            $desc = htmlspecialchars($product['description']);
+                            // description is optional (NULL in the database), and htmlspecialchars(NULL)
+                            // prints a "Deprecated" notice, so use an empty string instead
+                            $desc = htmlspecialchars($product['description'] ?? '');
                             echo strlen($desc) > 50 ? substr($desc, 0, 50) . '...' : $desc;
                             ?>
                         </td>

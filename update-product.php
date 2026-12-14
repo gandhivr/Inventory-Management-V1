@@ -1,6 +1,7 @@
 <?php
 session_start();
 require_once 'config/database.php';
+require_once 'includes/store.php'; // category list
 
 // Check if user is logged in and is a supplier or admin
 if (!isset($_SESSION['user_id']) || ($_SESSION['role'] !== 'supplier' && $_SESSION['role'] !== 'admin')) {
@@ -17,8 +18,14 @@ if ($product_id <= 0) {
 
 // Get product details
 try {
-    $stmt = $pdo->prepare("SELECT * FROM products WHERE id = ? AND supplier_id = ?");
-    $stmt->execute([$product_id, $_SESSION['user_id']]);
+    // Suppliers may only edit their own products; admins may edit any product
+    if ($_SESSION['role'] === 'admin') {
+        $stmt = $pdo->prepare("SELECT * FROM products WHERE id = ?");
+        $stmt->execute([$product_id]);
+    } else {
+        $stmt = $pdo->prepare("SELECT * FROM products WHERE id = ? AND supplier_id = ?");
+        $stmt->execute([$product_id, $_SESSION['user_id']]);
+    }
     $product = $stmt->fetch(PDO::FETCH_ASSOC);
 
     if (!$product) {
@@ -214,7 +221,7 @@ try {
         }
 
         /* Header Styles */
-        header {
+        header:not(.ec-header) {
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.95) 0%, rgba(255, 255, 255, 0.9) 100%);
             backdrop-filter: blur(20px);
             border-bottom: 1px solid var(--gray-200);
@@ -225,14 +232,14 @@ try {
             margin-bottom: var(--space-8);
         }
 
-        header .container {
+        header:not(.ec-header) .container {
             display: flex;
             flex-direction: column;
             gap: var(--space-6);
             padding: var(--space-8) var(--space-6);
         }
 
-        header h1 {
+        header:not(.ec-header) h1 {
             font-family: var(--font-heading);
             font-size: 2.5rem;
             font-weight: 800;
@@ -246,7 +253,7 @@ try {
             position: relative;
         }
 
-        header h1::after {
+        header:not(.ec-header) h1::after {
             content: '';
             position: absolute;
             bottom: -8px;
@@ -259,7 +266,7 @@ try {
         }
 
         /* Navigation Styles */
-        nav {
+        nav:not(.ec-nav-links):not(.ec-cats) {
             display: flex;
             align-items: center;
             justify-content: center;
@@ -274,7 +281,7 @@ try {
             overflow: hidden;
         }
 
-        nav::before {
+        nav:not(.ec-nav-links):not(.ec-cats)::before {
             content: '';
             position: absolute;
             top: 0;
@@ -284,7 +291,7 @@ try {
             background: linear-gradient(90deg, transparent, rgba(59, 130, 246, 0.3), transparent);
         }
 
-        nav a {
+        nav:not(.ec-nav-links):not(.ec-cats) a {
             font-weight: 600;
             color: var(--gray-700);
             text-decoration: none;
@@ -299,7 +306,7 @@ try {
             white-space: nowrap;
         }
 
-        nav a::before {
+        nav:not(.ec-nav-links):not(.ec-cats) a::before {
             content: '';
             position: absolute;
             top: 0;
@@ -313,7 +320,7 @@ try {
             z-index: -1;
         }
 
-        nav a:hover {
+        nav:not(.ec-nav-links):not(.ec-cats) a:hover {
             color: white;
             transform: translateY(-3px);
             box-shadow: var(--shadow-lg);
@@ -321,11 +328,11 @@ try {
             border-color: var(--primary-500);
         }
 
-        nav a:hover::before {
+        nav:not(.ec-nav-links):not(.ec-cats) a:hover::before {
             opacity: 1;
         }
 
-        nav span {
+        nav:not(.ec-nav-links):not(.ec-cats) span {
             font-weight: 700;
             color: var(--success-800);
             background: linear-gradient(135deg, var(--success-50) 0%, var(--success-100) 100%);
@@ -341,7 +348,7 @@ try {
             overflow: hidden;
         }
 
-        nav span::before {
+        nav:not(.ec-nav-links):not(.ec-cats) span::before {
             content: "👤";
             font-size: 1.1rem;
             animation: pulse 2s infinite;
@@ -776,7 +783,7 @@ try {
                 padding: 0 var(--space-4);
             }
             
-            nav {
+            nav:not(.ec-nav-links):not(.ec-cats) {
                 flex-direction: column;
                 gap: var(--space-4);
                 text-align: center;
@@ -788,7 +795,7 @@ try {
                 margin: 0 var(--space-4);
             }
             
-            header h1 {
+            header:not(.ec-header) h1 {
                 font-size: 2rem;
             }
             
@@ -802,19 +809,19 @@ try {
                 padding: 0 var(--space-3);
             }
             
-            header .container {
+            header:not(.ec-header) .container {
                 padding: var(--space-6) var(--space-4);
                 gap: var(--space-4);
             }
             
-            nav {
+            nav:not(.ec-nav-links):not(.ec-cats) {
                 flex-direction: column;
                 padding: var(--space-4);
                 gap: var(--space-3);
             }
             
-            nav a,
-            nav span {
+            nav:not(.ec-nav-links):not(.ec-cats) a,
+            nav:not(.ec-nav-links):not(.ec-cats) span {
                 width: 100%;
                 text-align: center;
                 justify-content: center;
@@ -850,7 +857,7 @@ try {
                 gap: var(--space-4);
             }
             
-            header h1 {
+            header:not(.ec-header) h1 {
                 font-size: 1.75rem;
             }
             
@@ -876,8 +883,8 @@ try {
                 font-size: 1.5rem;
             }
             
-            nav a,
-            nav span {
+            nav:not(.ec-nav-links):not(.ec-cats) a,
+            nav:not(.ec-nav-links):not(.ec-cats) span {
                 font-size: 0.8rem;
                 padding: var(--space-2) var(--space-3);
             }
@@ -887,7 +894,7 @@ try {
                 font-size: 1rem;
             }
             
-            header h1 {
+            header:not(.ec-header) h1 {
                 font-size: 1.5rem;
             }
         }
@@ -908,7 +915,7 @@ try {
         input:focus-visible,
         textarea:focus-visible,
         select:focus-visible,
-        nav a:focus-visible {
+        nav:not(.ec-nav-links):not(.ec-cats) a:focus-visible {
             outline: 3px solid var(--primary-500);
             outline-offset: 4px;
             border-radius: var(--radius-md);
@@ -920,8 +927,8 @@ try {
                 background: white !important;
             }
             
-            header,
-            nav,
+            header:not(.ec-header),
+            nav:not(.ec-nav-links):not(.ec-cats),
             .btn {
                 display: none !important;
             }
@@ -959,22 +966,7 @@ try {
     </style>
 </head>
 <body>
-    <!-- Header Section -->
-    <header>
-        <div class="container">
-            <h1>🏪 Professional Inventory System</h1>
-            <nav role="navigation" aria-label="Main navigation">
-                <a href="index.php" class="nav-item">🏠 Home</a>
-                <a href="supplier-dashboard.php" class="nav-item">📊 Dashboard</a>
-                <a href="product-list.php" class="nav-item">📦 My Products</a>
-                <a href="add-product.php" class="nav-item">➕ Add Product</a>
-                <span class="user-info">
-                    Welcome, <?php echo htmlspecialchars($_SESSION['username']); ?> (Supplier)
-                </span>
-                <a href="logout.php" class="nav-item logout">🚪 Logout</a>
-            </nav>
-        </div>
-    </header>
+    <?php include 'includes/navbar.php'; ?>
 
     <!-- Main Content -->
     <main>
@@ -1025,12 +1017,12 @@ try {
                             maxlength="1000"
                             placeholder="Describe your product features, benefits, and specifications..."
                             aria-describedby="description-help"
-                        ><?php echo htmlspecialchars($product['description']); ?></textarea>
+                        ><?php /* description can be NULL in the database; ?? '' avoids a PHP 8.1+ null notice */ echo htmlspecialchars($product['description'] ?? ''); ?></textarea>
                         <small id="description-help">Provide detailed information to help customers make informed decisions (10-1000 characters)</small>
                     </div>
 
                     <div class="form-group">
-                        <label for="price">💰 Price (USD):</label>
+                        <label for="price">💰 Price (₹):</label>
                         <input 
                             type="number" 
                             id="price" 
@@ -1062,6 +1054,15 @@ try {
                         <small id="stock-help">Current number of items available in inventory</small>
                     </div>
 
+                    <div class="form-group">
+                        <label for="category_id">🏷️ Category:</label>
+                        <select id="category_id" name="category_id" aria-describedby="category-help">
+                            <option value="">No category</option>
+                            <?php echo store_category_options($pdo, $product['category_id'] ?? null); ?>
+                        </select>
+                        <small id="category-help">Shoppers filter the shop by category, so pick the closest one</small>
+                    </div>
+
                     <?php if (!empty($product['image'])): ?>
                         <div class="form-group">
                             <label>🖼️ Current Product Image:</label>
@@ -1078,11 +1079,13 @@ try {
 
                     <div class="form-group">
                         <label for="image">🎨 Upload New Image (Optional):</label>
-                        <input 
-                            type="file" 
+                        <!-- SVG is not offered because SVG files can contain scripts; exact image types are listed
+                             instead of image/* because image/* would also let the file picker choose SVG files -->
+                        <input
+                            type="file"
                             id="image" 
                             name="image" 
-                            accept=".jpg,.jpeg,.jfif,.png,.gif,.webp,.bmp,.svg,.tiff,.tif,image/*"
+                            accept=".jpg,.jpeg,.jfif,.png,.gif,.webp,.bmp,.tiff,.tif,image/jpeg,image/png,image/gif,image/webp,image/bmp,image/tiff"
                             aria-describedby="image-help"
                         >
                         <small id="image-help">
@@ -1212,13 +1215,14 @@ try {
                         }
 
                         // File type validation - support all common image formats
+                        // SVG is not allowed because SVG files can contain scripts (the server rejects it too)
                         const allowedTypes = [
                             'image/jpeg', 'image/jpg', 'image/png', 'image/gif', 'image/webp',
-                            'image/bmp', 'image/x-windows-bmp', 'image/svg+xml',
+                            'image/bmp', 'image/x-windows-bmp',
                             'image/tiff', 'image/x-tiff'
                         ];
                         if (!allowedTypes.includes(file.type)) {
-                            showNotification('Please select a valid image file (JPG, PNG, GIF, WebP, BMP, SVG, TIFF)', 'error');
+                            showNotification('Please select a valid image file (JPG, PNG, GIF, WebP, BMP, TIFF)', 'error');
                             this.value = '';
                             return;
                         }

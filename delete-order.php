@@ -1,6 +1,9 @@
 <?php
 session_start();
 require_once 'config/database.php';
+require_once 'includes/csrf.php';
+require_once 'includes/orders.php';   // order_restock()
+require_once 'includes/activity.php'; // activity_log()
 
 // Check if user is logged in and is an admin
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
@@ -16,10 +19,32 @@ if ($order_id <= 0) {
 }
 
 // Handle deletion
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['confirm_delete'])) {
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['confirm_delete']) && !csrf_valid()) {
+    $error_message = 'Your session expired. Please press Delete Order again.';
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['confirm_delete'])) {
     try {
         $pdo->beginTransaction();
-        
+
+        $stmt = $pdo->prepare("SELECT o.status, o.total_amount, u.username FROM orders o
+                               LEFT JOIN users u ON u.id = o.user_id WHERE o.id = ? FOR UPDATE");
+        $stmt->execute([$order_id]);
+        $doomed = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$doomed) {
+            $pdo->rollBack();
+            header('Location: admin-orders.php');
+            exit();
+        }
+
+        // Not shipped yet: the items are still on the shelf, so they go back into stock.
+        // Shipped or delivered items have left, and cancelled orders already gave their stock back.
+        $restocked = in_array($doomed['status'], ['pending', 'processing'], true);
+        if ($restocked) {
+            order_restock($pdo, $order_id);
+        }
+        activity_log($pdo, 'order.delete', 'order', $order_id,
+            'Order of ' . ($doomed['username'] ?? 'deleted user') . ', ₹' . number_format((float) $doomed['total_amount'], 2)
+            . ' (' . order_status_info($doomed['status'] ?: 'pending')['badge'] . ')' . ($restocked ? ' · items put back in stock' : ''));
+
         // Delete order items first (foreign key constraint)
         $stmt = $pdo->prepare("DELETE FROM order_items WHERE order_id = ?");
         $stmt->execute([$order_id]);
@@ -29,13 +54,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['confirm_delete'])) {
         $stmt->execute([$order_id]);
         
         $pdo->commit();
-        $_SESSION['success_message'] = "Order #$order_id has been deleted successfully.";
-        header('Location: admin-orders.php');
+        header('Location: admin-orders.php?success=' . urlencode("Order #$order_id has been deleted." . ($restocked ? ' Its items went back into stock.' : '')));
         exit();
-        
+
     } catch (PDOException $e) {
-        $pdo->rollBack();
-        $error_message = "Error deleting order: " . $e->getMessage();
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        error_log('delete-order: ' . $e->getMessage());
+        $error_message = "The order could not be deleted. Please try again.";
     }
 }
 
@@ -72,216 +99,99 @@ try {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Delete Order #<?php echo $order_id; ?> - Inventory Management</title>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="css/ecommerce-theme.css?v=1">
     <style>
-        /* Modern Dark Theme for Delete Order */
-        @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700;800;900&display=swap');
-
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-
         body {
-            font-family: 'Poppins', sans-serif;
-            background: linear-gradient(135deg, #0f0f23 0%, #1a1a2e 50%, #16213e 100%);
-            background-attachment: fixed;
+            background: var(--ec-bg, #f8fafc);
+            color: var(--ec-text, #0f172a);
+            font-family: var(--ec-font, 'Inter', sans-serif);
+            margin: 0;
             min-height: 100vh;
-            color: #e2e8f0;
+        }
+        .delete-container {
+            max-width: 560px;
+            margin: 2.5rem auto;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 16px;
+            padding: 2rem;
+            box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+        }
+        .delete-header { text-align: center; margin-bottom: 1.5rem; }
+        .delete-icon {
+            width: 60px;
+            height: 60px;
+            margin: 0 auto 0.9rem;
+            border-radius: 50%;
+            background: #fef2f2;
+            color: #dc2626;
+            border: 1px solid #fecaca;
             display: flex;
             align-items: center;
             justify-content: center;
-            padding: 20px;
+            font-size: 1.5rem;
         }
-
-        .delete-container {
-            max-width: 600px;
-            width: 100%;
-            background: rgba(30, 41, 59, 0.9);
-            border-radius: 25px;
-            padding: 40px;
-            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
-            border: 1px solid rgba(100, 116, 139, 0.2);
-            backdrop-filter: blur(20px);
-            position: relative;
-            overflow: hidden;
-        }
-
-        .delete-container::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            height: 4px;
-            background: linear-gradient(90deg, #ef4444, #dc2626);
-        }
-
-        .delete-header {
-            text-align: center;
-            margin-bottom: 30px;
-        }
-
-        .delete-icon {
-            font-size: 4rem;
-            color: #ef4444;
-            margin-bottom: 20px;
-            animation: pulse 2s infinite;
-        }
-
-        .delete-title {
-            font-size: 2rem;
-            font-weight: 800;
-            color: #f1f5f9;
-            margin-bottom: 10px;
-        }
-
-        .delete-subtitle {
-            color: #cbd5e1;
-            font-size: 1.1rem;
-        }
-
+        .delete-title { margin: 0 0 0.35rem; font-size: 1.45rem; font-weight: 700; color: #0f172a; }
+        .delete-subtitle { margin: 0; color: #64748b; font-size: 0.95rem; }
         .order-details {
-            background: rgba(15, 23, 42, 0.6);
-            padding: 25px;
-            border-radius: 15px;
-            margin: 30px 0;
-            border: 1px solid rgba(100, 116, 139, 0.3);
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            padding: 1rem 1.25rem;
+            margin-bottom: 1.25rem;
         }
-
         .detail-row {
             display: flex;
             justify-content: space-between;
-            align-items: center;
-            padding: 12px 0;
-            border-bottom: 1px solid rgba(100, 116, 139, 0.2);
+            padding: 0.45rem 0;
+            border-bottom: 1px solid #e2e8f0;
+            font-size: 0.92rem;
         }
-
-        .detail-row:last-child {
-            border-bottom: none;
-        }
-
-        .detail-label {
-            color: #cbd5e1;
-            font-weight: 600;
-        }
-
-        .detail-value {
-            color: #f1f5f9;
-            font-weight: 500;
-        }
-
+        .detail-row:last-child { border-bottom: none; }
+        .detail-label { color: #64748b; font-weight: 600; }
+        .detail-value { color: #0f172a; font-weight: 600; }
         .warning-message {
-            background: rgba(239, 68, 68, 0.1);
-            border: 1px solid #ef4444;
-            border-radius: 12px;
-            padding: 20px;
-            margin: 30px 0;
-            color: #fca5a5;
-            text-align: center;
-            font-weight: 600;
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            color: #991b1b;
+            padding: 0.9rem 1rem;
+            border-radius: 10px;
+            font-size: 0.88rem;
+            margin-bottom: 1.5rem;
         }
-
-        .warning-message i {
-            font-size: 1.5rem;
-            margin-bottom: 10px;
-            display: block;
+        .alert-error {
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            color: #991b1b;
+            padding: 0.9rem 1rem;
+            border-radius: 10px;
+            margin-bottom: 1.25rem;
         }
-
         .form-actions {
             display: flex;
-            gap: 20px;
-            justify-content: center;
-            margin-top: 30px;
+            justify-content: flex-end;
+            gap: 0.75rem;
         }
-
         .btn {
-            padding: 15px 30px;
-            border-radius: 12px;
-            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.45rem;
+            padding: 0.65rem 1.25rem;
+            border-radius: 10px;
             font-weight: 600;
-            font-size: 1rem;
-            transition: all 0.3s ease;
-            border: none;
+            font-size: 0.92rem;
+            text-decoration: none;
+            border: 1px solid transparent;
             cursor: pointer;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.3);
         }
-
-        .btn-danger {
-            background: linear-gradient(135deg, #ef4444, #dc2626);
-            color: #f1f5f9;
-        }
-
-        .btn-danger:hover {
-            transform: translateY(-3px);
-            box-shadow: 0 8px 25px rgba(239, 68, 68, 0.5);
-            color: #f1f5f9;
-            text-decoration: none;
-        }
-
-        .btn-secondary {
-            background: linear-gradient(135deg, #64748b, #475569);
-            color: #f1f5f9;
-        }
-
-        .btn-secondary:hover {
-            transform: translateY(-3px);
-            box-shadow: 0 8px 25px rgba(100, 116, 139, 0.5);
-            color: #f1f5f9;
-            text-decoration: none;
-        }
-
-        .alert {
-            padding: 15px 20px;
-            border-radius: 12px;
-            margin-bottom: 30px;
-            font-weight: 600;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .alert-error {
-            background: rgba(239, 68, 68, 0.2);
-            color: #f87171;
-            border: 1px solid #ef4444;
-        }
-
-        @keyframes pulse {
-            0%, 100% { transform: scale(1); }
-            50% { transform: scale(1.1); }
-        }
-
-        /* Responsive Design */
-        @media (max-width: 768px) {
-            .delete-container {
-                padding: 30px 20px;
-                margin: 10px;
-            }
-            
-            .delete-title {
-                font-size: 1.5rem;
-            }
-            
-            .delete-subtitle {
-                font-size: 1rem;
-            }
-            
-            .form-actions {
-                flex-direction: column;
-            }
-            
-            .btn {
-                width: 100%;
-                justify-content: center;
-            }
-        }
+        .btn-secondary { background: #f1f5f9; color: #334155; border-color: #cbd5e1; }
+        .btn-secondary:hover { background: #e2e8f0; }
+        .btn-danger { background: #dc2626; color: #ffffff; }
+        .btn-danger:hover { background: #b91c1c; }
     </style>
 </head>
 <body>
+    <?php include 'includes/navbar.php'; ?>
     <div class="delete-container">
         <?php if (isset($error_message)): ?>
             <div class="alert alert-error">
@@ -313,7 +223,8 @@ try {
             </div>
             <div class="detail-row">
                 <span class="detail-label">Status:</span>
-                <span class="detail-value"><?php echo ucfirst($order['status']); ?></span>
+                <!-- ?? '' because orders.status is a nullable column; ucfirst(NULL) prints a "Deprecated" notice -->
+                <span class="detail-value"><?php echo ucfirst($order['status'] ?? ''); ?></span>
             </div>
             <div class="detail-row">
                 <span class="detail-label">Items Count:</span>
@@ -328,9 +239,13 @@ try {
         <div class="warning-message">
             <i class="fas fa-exclamation-triangle"></i>
             <strong>Warning:</strong> This action cannot be undone. All order data and associated items will be permanently deleted.
+            <?php if (in_array($order['status'], ['pending', 'processing'], true)): ?>
+                The items haven't shipped yet, so they will go back into stock.
+            <?php endif; ?>
         </div>
 
-        <form method="POST" action="">
+        <form method="POST" action="delete-order.php?id=<?php echo (int) $order_id; ?>">
+            <?php echo csrf_field(); ?>
             <div class="form-actions">
                 <a href="admin-orders.php" class="btn btn-secondary">
                     <i class="fas fa-times"></i> Cancel

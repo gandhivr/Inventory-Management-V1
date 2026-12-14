@@ -1,148 +1,180 @@
 <?php
+/**
+ * Checkout (buyers): delivery address + order review, then "Place order".
+ *
+ * - The address form is filled in from the buyer's profile and can be saved back to it.
+ * - Placing the order uses order_place() (includes/orders.php): one transaction that locks the
+ *   products, checks price / stock / availability again, saves the order as "Pending",
+ *   takes the items out of stock and empties the cart. Two buyers can't buy the same last item.
+ * - The form has a CSRF token and can only be sent once (no double orders from a double click).
+ */
 session_start();
 require_once 'config/database.php';
 require_once 'config/email-sendgrid.php';
+require_once 'includes/address-helpers.php';
+require_once 'includes/store.php';
+require_once 'includes/orders.php';
 
-// Check if user is logged in and is a buyer
-if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'buyer') {
-    header('Location: login.php');
+if (!isset($_SESSION['user_id']) || ($_SESSION['role'] ?? '') !== 'buyer') {
+    header('Location: login.php?' . http_build_query(['redirect' => 'checkout.php', 'notice' => 'Sign in to check out.']));
     exit();
 }
 
-$user_id = $_SESSION['user_id'];
+$user_id = (int) $_SESSION['user_id'];
+$role = 'buyer';
+$is_post = ($_SERVER['REQUEST_METHOD'] === 'POST');
+ensureOrderShippingColumns($pdo);
 
-// Get cart items
 try {
-    $stmt = $pdo->prepare("
-        SELECT c.id as cart_id, c.quantity, p.id as product_id, p.name, p.price, p.stock_quantity
-        FROM cart c 
-        JOIN products p ON c.product_id = p.id 
-        WHERE c.user_id = ?
-    ");
+    $items = order_cart_items($pdo, $user_id);
+    $stmt = $pdo->prepare('SELECT name, username, email FROM users WHERE id = ?');
     $stmt->execute([$user_id]);
-    $cart_items = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-    if (empty($cart_items)) {
-        header('Location: cart.php?error=Your cart is empty');
-        exit();
-    }
-
-    // Calculate total and verify stock
-    $total_amount = 0;
-    $stock_errors = [];
-    
-    foreach ($cart_items as $item) {
-        if ($item['quantity'] > $item['stock_quantity']) {
-            $stock_errors[] = $item['name'] . ' (requested: ' . $item['quantity'] . ', available: ' . $item['stock_quantity'] . ')';
-        }
-        $total_amount += $item['price'] * $item['quantity'];
-    }
-
-    if (!empty($stock_errors)) {
-        $error_message = 'Insufficient stock for: ' . implode(', ', $stock_errors);
-        header('Location: cart.php?error=' . urlencode($error_message));
-        exit();
-    }
-
+    $buyer_user = $stmt->fetch(PDO::FETCH_ASSOC) ?: ['name' => '', 'username' => '', 'email' => ''];
+    $buyer_profile = getBuyerProfile($pdo, $user_id);
 } catch (PDOException $e) {
-    header('Location: cart.php?error=Error processing checkout');
+    header('Location: cart.php?' . http_build_query(['error' => 'We could not open checkout. Please try again.']));
     exit();
 }
 
-// Process checkout if form is submitted
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    try {
-        $pdo->beginTransaction();
-
-        // Create order
-        $stmt = $pdo->prepare("INSERT INTO orders (user_id, total_amount, status) VALUES (?, ?, 'completed')");
-        $stmt->execute([$user_id, $total_amount]);
-        $order_id = $pdo->lastInsertId();
-
-        // Create order items and update product stock
-        foreach ($cart_items as $item) {
-            // Add order item
-            $stmt = $pdo->prepare("INSERT INTO order_items (order_id, product_id, quantity, price) VALUES (?, ?, ?, ?)");
-            $stmt->execute([$order_id, $item['product_id'], $item['quantity'], $item['price']]);
-
-            // Update product stock
-            $stmt = $pdo->prepare("UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?");
-            $stmt->execute([$item['quantity'], $item['product_id']]);
-        }
-
-        // Clear cart
-        $stmt = $pdo->prepare("DELETE FROM cart WHERE user_id = ?");
-        $stmt->execute([$user_id]);
-
-        $pdo->commit();
-
-        // Send email notifications after successful order
-        try {
-            // Get buyer information
-            $stmt = $pdo->prepare("SELECT name, email FROM users WHERE id = ?");
-            $stmt->execute([$user_id]);
-            $buyer = $stmt->fetch(PDO::FETCH_ASSOC);
-            
-            // Prepare order details for emails
-            $order_details = [
-                'buyer_name' => $buyer['name'],
-                'buyer_email' => $buyer['email'],
-                'total_amount' => $total_amount,
-                'items' => []
-            ];
-            
-            // Get detailed order items with supplier info
-            $stmt = $pdo->prepare("
-                SELECT oi.*, p.name, p.supplier_id 
-                FROM order_items oi
-                JOIN products p ON oi.product_id = p.id
-                WHERE oi.order_id = ?
-            ");
-            $stmt->execute([$order_id]);
-            $order_items_details = $stmt->fetchAll(PDO::FETCH_ASSOC);
-            
-            // Group items by supplier
-            $supplier_items = [];
-            foreach ($order_items_details as $item) {
-                $order_details['items'][] = [
-                    'name' => $item['name'],
-                    'quantity' => $item['quantity'],
-                    'price' => $item['price']
-                ];
-                
-                if (!isset($supplier_items[$item['supplier_id']])) {
-                    $supplier_items[$item['supplier_id']] = [];
-                }
-                $supplier_items[$item['supplier_id']][] = [
-                    'name' => $item['name'],
-                    'quantity' => $item['quantity'],
-                    'price' => $item['price']
-                ];
-            }
-            
-            // Send email to buyer
-            sendOrderConfirmationToBuyer($order_id, $order_details);
-            
-            // Send email to admin
-            sendOrderNotificationToAdmin($order_id, $order_details);
-            
-            // Send email to each supplier
-            foreach ($supplier_items as $supplier_id => $items) {
-                sendOrderNotificationToSupplier($order_id, $supplier_id, $items, $order_details);
-            }
-            
-        } catch (Exception $e) {
-            // Log error but don't stop the order process
-            error_log("Email notification error: " . $e->getMessage());
-        }
-
-        header('Location: order-success.php?order_id=' . $order_id);
-        exit();
-
-    } catch (PDOException $e) {
-        $pdo->rollBack();
-        $checkout_error = 'Checkout failed. Please try again.';
+if (!$items) {
+    if ($is_post) {
+        // Usually a second click after the order was already placed
+        header('Location: buyer-orders.php?' . http_build_query(['success' => 'Your cart is empty. If you just placed an order, it is listed here.']));
+    } else {
+        header('Location: cart.php?' . http_build_query(['error' => 'Your cart is empty.']));
     }
+    exit();
+}
+foreach ($items as $it) {
+    if ($it['problem'] !== null) {
+        header('Location: cart.php?' . http_build_query(['error' => 'Some items in your cart need your attention before checkout.']));
+        exit();
+    }
+}
+
+$total = 0.0;
+$units = 0;
+$stores = []; // items grouped by the store that ships them
+foreach ($items as $it) {
+    $total += $it['line_total'];
+    $units += (int) $it['quantity'];
+    $key = (int) $it['supplier_id'];
+    if (!isset($stores[$key])) {
+        $stores[$key] = ['name' => $it['store_name'], 'address' => $it['store_address'], 'items' => []];
+    }
+    $stores[$key]['items'][] = $it;
+}
+$total = round($total, 2);
+
+/** A posted text field, trimmed (empty string when missing or not text). */
+function co_post($key)
+{
+    return isset($_POST[$key]) && is_string($_POST[$key]) ? trim($_POST[$key]) : '';
+}
+
+$shipping_name = $is_post ? co_post('shipping_name') : trim((string) ($buyer_user['name'] ?: $buyer_user['username']));
+$shipping_phone = $is_post ? co_post('shipping_phone') : $buyer_profile['phone'];
+$shipping_address = $is_post ? co_post('shipping_address') : $buyer_profile['address'];
+$delivery_notes = $is_post ? co_post('delivery_notes') : '';
+$save_address = $is_post ? isset($_POST['save_address']) : true;
+
+$errors = [];
+$checkout_error = null;
+
+if ($is_post) {
+    if (!csrf_valid()) {
+        $checkout_error = 'Your session expired. Please check your details and press "Place order" again.';
+    }
+
+    $name_len = mb_strlen($shipping_name);
+    if ($name_len < 2 || $name_len > 100) {
+        $errors['shipping_name'] = 'Enter the name of the person receiving the order.';
+    }
+    $digits = preg_replace('/\D/', '', $shipping_phone);
+    if (!preg_match('/^[0-9+\-\s()]+$/', $shipping_phone) || strlen($digits) < 10 || strlen($digits) > 15) {
+        $errors['shipping_phone'] = 'Enter a phone number with 10 to 15 digits, for example 98765 43210.';
+    }
+    $addr_len = mb_strlen($shipping_address);
+    if ($addr_len < 10 || $addr_len > 500) {
+        $errors['shipping_address'] = 'Enter the full address: house / flat, street, area, city and PIN code.';
+    }
+    if (mb_strlen($delivery_notes) > 300) {
+        $errors['delivery_notes'] = 'Please keep delivery instructions under 300 characters.';
+    }
+
+    if (!$checkout_error && !$errors) {
+        $result = order_place($pdo, $user_id, [
+            'name' => $shipping_name,
+            'phone' => $shipping_phone,
+            'address' => $shipping_address,
+            'notes' => $delivery_notes,
+        ]);
+
+        if (!$result['ok']) {
+            if (in_array($result['code'], ['empty', 'changed'], true)) {
+                // The cart changed (sold out, removed...): show the cart so the buyer can see what
+                header('Location: cart.php?' . http_build_query(['error' => $result['error']]));
+                exit();
+            }
+            $checkout_error = $result['error'];
+        } else {
+            $order_id = $result['order_id'];
+
+            // Remember the address for next time (never blocks the order)
+            if ($save_address || $buyer_profile['address'] === '') {
+                try {
+                    saveBuyerProfile($pdo, $user_id, $shipping_address, $shipping_phone);
+                } catch (PDOException $e) {
+                    error_log('checkout: could not save buyer address: ' . $e->getMessage());
+                }
+            }
+
+            // Emails to the buyer, the admin and each seller (skipped when email isn't set up)
+            try {
+                $order_details = [
+                    'buyer_name' => $buyer_user['name'] ?: $buyer_user['username'],
+                    'buyer_email' => $buyer_user['email'],
+                    'shipping_name' => $shipping_name,
+                    'shipping_phone' => $shipping_phone,
+                    'shipping_address' => $shipping_address,
+                    'delivery_notes' => $delivery_notes,
+                    'total_amount' => $result['total'],
+                    'items' => [],
+                ];
+                $supplier_items = [];
+                foreach ($result['items'] as $line) {
+                    $row = ['name' => $line['name'], 'quantity' => $line['quantity'], 'price' => $line['price']];
+                    $order_details['items'][] = $row;
+                    $supplier_items[$line['supplier_id']][] = $row;
+                }
+                sendOrderConfirmationToBuyer($order_id, $order_details);
+                sendOrderNotificationToAdmin($order_id, $order_details);
+                foreach ($supplier_items as $supplier_id => $rows) {
+                    sendOrderNotificationToSupplier($order_id, $supplier_id, $rows, $order_details);
+                }
+            } catch (Throwable $e) {
+                error_log('Email notification error: ' . $e->getMessage());
+            }
+
+            header('Location: order-success.php?order_id=' . $order_id);
+            exit();
+        }
+    }
+}
+
+$footer_categories = store_categories($pdo);
+
+/** Inline error text under a field. */
+function co_error(array $errors, $field)
+{
+    if (isset($errors[$field])) {
+        echo '<span class="co-hint" style="color:#b91c1c;font-weight:600" id="' . $field . '-err"><i class="fas fa-circle-exclamation"></i> ' . store_e($errors[$field]) . '</span>';
+    }
+}
+/** aria attributes for a field that has an error. */
+function co_invalid(array $errors, $field)
+{
+    return isset($errors[$field]) ? ' aria-invalid="true" aria-describedby="' . $field . '-err" style="border-color:#f87171"' : '';
 }
 ?>
 <!DOCTYPE html>
@@ -150,292 +182,127 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Checkout - Inventory Management System</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="css/unified-dashboard.css">
-    <link rel="stylesheet" href="css/cyberpunk-header.css?v=2">
-    <style>
-        /* CRITICAL TEXT VISIBILITY FIXES FOR CHECKOUT */
-        
-        /* Force ALL text to be visible */
-        *, *::before, *::after {
-            color: #f8fafc !important;
-        }
-        
-        /* Main content styling */
-        main {
-            padding: 2rem 0 !important;
-            color: #f8fafc !important;
-        }
-        
-        /* Page title styling */
-        h2 {
-            color: #f8fafc !important;
-            font-size: 2.5rem !important;
-            font-weight: 700 !important;
-            text-align: center !important;
-            margin-bottom: 0.5rem !important;
-        }
-        
-        /* Subtitle styling */
-        main p {
-            color: #cbd5e1 !important;
-            text-align: center !important;
-            font-size: 1.1rem !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        /* Card styling */
-        .checkout-card {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1rem !important;
-            border: 1px solid rgba(16, 185, 129, 0.2) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-            padding: 2rem !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        /* Card headers */
-        .checkout-card h3 {
-            color: #f8fafc !important;
-            font-size: 1.5rem !important;
-            font-weight: 700 !important;
-            margin-bottom: 1.5rem !important;
-            display: flex !important;
-            align-items: center !important;
-            gap: 0.5rem !important;
-        }
-        
-        /* Order item styling */
-        .order-item {
-            display: flex !important;
-            justify-content: space-between !important;
-            align-items: center !important;
-            padding: 1rem 0 !important;
-            border-bottom: 1px solid rgba(16, 185, 129, 0.2) !important;
-        }
-        
-        .order-item h4 {
-            color: #f8fafc !important;
-            font-size: 1.1rem !important;
-            font-weight: 600 !important;
-            margin-bottom: 0.25rem !important;
-        }
-        
-        .order-item p {
-            color: #cbd5e1 !important;
-            font-size: 0.9rem !important;
-            margin: 0 !important;
-            text-align: left !important;
-        }
-        
-        .order-item strong {
-            color: #10b981 !important;
-            font-size: 1.1rem !important;
-            font-weight: 700 !important;
-        }
-        
-        /* Total styling */
-        .total-section {
-            padding: 1.5rem 0 !important;
-            font-size: 1.3rem !important;
-            font-weight: 700 !important;
-            color: #10b981 !important;
-            text-align: right !important;
-            border-top: 2px solid rgba(16, 185, 129, 0.3) !important;
-        }
-        
-        /* Payment card styling */
-        .payment-card {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1rem !important;
-            border: 1px solid rgba(16, 185, 129, 0.2) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-            padding: 2rem !important;
-            position: sticky !important;
-            top: 2rem !important;
-        }
-        
-        .payment-card h3 {
-            color: #f8fafc !important;
-            font-size: 1.3rem !important;
-            font-weight: 700 !important;
-            margin-bottom: 1rem !important;
-        }
-        
-        .payment-card p {
-            color: #cbd5e1 !important;
-            margin-bottom: 2rem !important;
-            text-align: left !important;
-        }
-        
-        /* Total highlight box */
-        .total-highlight {
-            background: rgba(16, 185, 129, 0.1) !important;
-            padding: 1.5rem !important;
-            border-radius: 0.75rem !important;
-            margin-bottom: 2rem !important;
-            border-left: 4px solid #10b981 !important;
-        }
-        
-        .total-highlight span:first-child {
-            font-weight: 600 !important;
-            color: #cbd5e1 !important;
-        }
-        
-        .total-highlight span:last-child {
-            font-size: 1.5rem !important;
-            font-weight: 700 !important;
-            color: #10b981 !important;
-        }
-        
-        /* Button styling */
-        .btn {
-            font-weight: 600 !important;
-            padding: 1rem 2rem !important;
-            border-radius: 0.5rem !important;
-            border: none !important;
-            transition: all 0.3s ease !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            gap: 0.5rem !important;
-            font-size: 1.1rem !important;
-            text-decoration: none !important;
-        }
-        
-        .btn-success {
-            background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
-            color: white !important;
-        }
-        
-        .btn-success:hover {
-            background: linear-gradient(135deg, #059669 0%, #047857 100%) !important;
-            transform: translateY(-2px) !important;
-            box-shadow: 0 8px 15px rgba(16, 185, 129, 0.4) !important;
-            color: white !important;
-        }
-        
-        .btn-secondary {
-            background: linear-gradient(135deg, #6b7280 0%, #4b5563 100%) !important;
-            color: white !important;
-        }
-        
-        .btn-secondary:hover {
-            background: linear-gradient(135deg, #4b5563 0%, #374151 100%) !important;
-            transform: translateY(-2px) !important;
-            box-shadow: 0 8px 15px rgba(107, 114, 128, 0.4) !important;
-            color: white !important;
-        }
-        
-        /* Alert styling */
-        .alert {
-            background: rgba(239, 68, 68, 0.1) !important;
-            color: #ef4444 !important;
-            border: 1px solid rgba(239, 68, 68, 0.3) !important;
-            border-radius: 0.75rem !important;
-            padding: 1rem 1.5rem !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        /* Grid layout */
-        .checkout-grid {
-            display: grid !important;
-            grid-template-columns: 2fr 1fr !important;
-            gap: 2rem !important;
-        }
-        
-        @media (max-width: 768px) {
-            .checkout-grid {
-                grid-template-columns: 1fr !important;
-            }
-            
-            .payment-card {
-                position: static !important;
-            }
-        }
-    </style>
+    <title>Checkout - ProStock</title>
+    <?php store_head_assets(); ?>
 </head>
-<body>
-    <div class="container">
-        <header>
-            <div class="container">
-                <h1>Inventory Management System</h1>
-                <nav>
-                    <a href="index.php">Home</a>
-                    <a href="buyer-dashboard.php">Dashboard</a>
-                    <a href="cart.php">Back to Cart</a>
-                    <span>Welcome, <?php echo htmlspecialchars($_SESSION['username']); ?> (Buyer)</span>
-                    <a href="logout.php">Logout</a>
-                </nav>
-            </div>
-        </header>
+<body class="st-page">
+    <a class="st-skip" href="#main">Skip to content</a>
+    <?php include 'includes/navbar.php'; ?>
 
-        <main>
-            <div class="text-center mb-4">
-                <h2><i class="fas fa-shopping-cart"></i> Checkout</h2>
-                <p>Review your order and complete your purchase</p>
-            </div>
+    <main id="main" class="st-main">
+        <div class="st-container">
+            <ol class="co-steps" aria-label="Checkout steps">
+                <li class="done"><span class="num"><i class="fas fa-check"></i></span> <a href="cart.php">Cart</a></li>
+                <li class="now" aria-current="step"><span class="num">2</span> Delivery</li>
+                <li><span class="num">3</span> Done</li>
+            </ol>
 
-            <?php if (isset($checkout_error)): ?>
-                <div class="alert">
-                    <i class="fas fa-exclamation-triangle"></i>
-                    <?php echo htmlspecialchars($checkout_error); ?>
+            <div class="st-page-head">
+                <div>
+                    <h1>Checkout</h1>
+                    <p>Check where your order should go, then place it.</p>
                 </div>
+                <a href="cart.php" class="st-btn st-btn-outline"><i class="fas fa-arrow-left"></i> Back to cart</a>
+            </div>
+
+            <?php if ($checkout_error): ?>
+                <div class="st-alert st-alert-error" role="alert"><i class="fas fa-circle-exclamation"></i><span><?php echo store_e($checkout_error); ?></span></div>
+            <?php elseif ($errors): ?>
+                <div class="st-alert st-alert-error" role="alert"><i class="fas fa-circle-exclamation"></i><span>Please correct the highlighted fields.</span></div>
             <?php endif; ?>
 
-            <div class="checkout-grid">
-                <div class="checkout-card">
-                    <h3>
-                        <i class="fas fa-clipboard-list"></i> Order Summary
-                    </h3>
-                    
-                    <?php foreach ($cart_items as $item): ?>
-                        <div class="order-item">
-                            <div>
-                                <h4><?php echo htmlspecialchars($item['name']); ?></h4>
-                                <p>Quantity: <?php echo $item['quantity']; ?> × ₹<?php echo number_format($item['price'], 2); ?></p>
+            <form method="POST" action="checkout.php" data-once novalidate>
+                <?php echo csrf_field(); ?>
+                <div class="co-layout">
+                    <div>
+                        <section class="st-card co-card" aria-labelledby="addrTitle">
+                            <h2 id="addrTitle"><span class="n">1</span> Delivery address</h2>
+                            <?php if ($buyer_profile['address'] === '' && !$is_post): ?>
+                                <div class="st-alert st-alert-info"><i class="fas fa-circle-info"></i><span>No saved address yet. Enter it below and we'll remember it for next time.</span></div>
+                            <?php endif; ?>
+                            <div class="co-grid">
+                                <div class="co-field">
+                                    <label for="shipping_name">Full name of receiver</label>
+                                    <input class="st-input" type="text" id="shipping_name" name="shipping_name" maxlength="100" autocomplete="name" required
+                                           value="<?php echo store_e($shipping_name); ?>"<?php echo co_invalid($errors, 'shipping_name'); ?>>
+                                    <?php co_error($errors, 'shipping_name'); ?>
+                                </div>
+                                <div class="co-field">
+                                    <label for="shipping_phone">Phone number</label>
+                                    <input class="st-input" type="tel" id="shipping_phone" name="shipping_phone" maxlength="20" autocomplete="tel" inputmode="tel" required
+                                           placeholder="e.g. 98765 43210" value="<?php echo store_e($shipping_phone); ?>"<?php echo co_invalid($errors, 'shipping_phone'); ?>>
+                                    <?php co_error($errors, 'shipping_phone'); ?>
+                                    <?php if (!isset($errors['shipping_phone'])): ?><span class="co-hint">The courier calls this number if needed.</span><?php endif; ?>
+                                </div>
+                                <div class="co-field full">
+                                    <label for="shipping_address">Full address</label>
+                                    <textarea class="st-input" id="shipping_address" name="shipping_address" rows="3" maxlength="500" autocomplete="street-address" required
+                                              placeholder="House / flat no., building, street, area, city, state, PIN code"<?php echo co_invalid($errors, 'shipping_address'); ?>><?php echo store_e($shipping_address); ?></textarea>
+                                    <?php co_error($errors, 'shipping_address'); ?>
+                                </div>
+                                <div class="co-field full">
+                                    <label for="delivery_notes">Delivery instructions <span style="font-weight:500;color:#64748b">(optional)</span></label>
+                                    <input class="st-input" type="text" id="delivery_notes" name="delivery_notes" maxlength="300"
+                                           placeholder="e.g. Call when you arrive, leave at reception" value="<?php echo store_e($delivery_notes); ?>"<?php echo co_invalid($errors, 'delivery_notes'); ?>>
+                                    <?php co_error($errors, 'delivery_notes'); ?>
+                                </div>
+                                <label class="st-check co-field full">
+                                    <input type="checkbox" name="save_address" value="1" <?php echo $save_address ? 'checked' : ''; ?>>
+                                    <span>Save this address and phone number to my profile</span>
+                                </label>
                             </div>
-                            <div>
-                                <strong>₹<?php echo number_format($item['price'] * $item['quantity'], 2); ?></strong>
+                        </section>
+
+                        <section class="st-card co-card" aria-labelledby="payTitle">
+                            <h2 id="payTitle"><span class="n">2</span> Payment</h2>
+                            <div class="co-pay">
+                                <i class="fas fa-money-bill-wave" aria-hidden="true"></i>
+                                <div>
+                                    <strong>Pay on delivery</strong>
+                                    <span>No online payment is taken. You pay when your order arrives.</span>
+                                </div>
                             </div>
-                        </div>
-                    <?php endforeach; ?>
+                        </section>
 
-                    <div class="total-section">
-                        <i class="fas fa-calculator"></i> Total: ₹<?php echo number_format($total_amount, 2); ?>
+                        <section class="st-card co-card" aria-labelledby="itemsTitle">
+                            <h2 id="itemsTitle"><span class="n">3</span> Review items (<?php echo $units; ?>)</h2>
+                            <?php foreach ($stores as $store): ?>
+                                <div class="co-store">
+                                    <div class="co-store-name"><i class="fas fa-store"></i> Ships from <?php echo store_e($store['name']); ?><?php if (!empty($store['address'])): ?> &middot; <span style="text-transform:none;letter-spacing:0;font-weight:500"><?php echo store_e($store['address']); ?></span><?php endif; ?></div>
+                                    <?php foreach ($store['items'] as $it): $img = store_image($it['image'], true); ?>
+                                        <div class="co-line">
+                                            <span class="co-thumb"><?php if ($img): ?><img src="<?php echo store_e($img); ?>" alt="" loading="lazy" width="480" height="360"><?php else: ?><i class="fas fa-box-open"></i><?php endif; ?></span>
+                                            <div>
+                                                <div class="nm"><?php echo store_e($it['name']); ?></div>
+                                                <small><?php echo (int) $it['quantity']; ?> &times; <?php echo store_money($it['price']); ?></small>
+                                            </div>
+                                            <span class="amt"><?php echo store_money($it['line_total']); ?></span>
+                                        </div>
+                                    <?php endforeach; ?>
+                                </div>
+                            <?php endforeach; ?>
+                        </section>
                     </div>
-                </div>
 
-                <div class="payment-card">
-                    <h3>
-                        <i class="fas fa-credit-card"></i> Complete Order
-                    </h3>
-                    <p>Review your order and click the button below to complete your purchase.</p>
-                    
-                    <div class="total-highlight">
-                        <div style="display: flex; justify-content: space-between; align-items: center;">
-                            <span>Order Total:</span>
-                            <span>₹<?php echo number_format($total_amount, 2); ?></span>
-                        </div>
-                    </div>
-                    
-                    <form method="POST" style="margin-bottom: 1rem;">
-                        <button type="submit" class="btn btn-success" style="width: 100%;">
-                            <i class="fas fa-rocket"></i> Complete Order (₹<?php echo number_format($total_amount, 2); ?>)
+                    <aside class="ct-summary st-card" aria-labelledby="totalTitle">
+                        <h2 id="totalTitle">Order total</h2>
+                        <div class="ct-row"><span>Items (<?php echo $units; ?>)</span><span><?php echo store_money($total); ?></span></div>
+                        <div class="ct-row"><span>Delivery</span><span class="ct-free">Free</span></div>
+                        <div class="ct-row total"><span>To pay on delivery</span><span><?php echo store_money($total); ?></span></div>
+                        <button type="submit" class="st-btn st-btn-success st-btn-lg st-btn-block" data-busy="Placing your order...">
+                            <i class="fas fa-check"></i> Place order
                         </button>
-                    </form>
-
-                    <a href="cart.php" class="btn btn-secondary" style="width: 100%; text-align: center; display: block;">
-                        <i class="fas fa-arrow-left"></i> Back to Cart
-                    </a>
+                        <p class="co-note">You can cancel for free while the order is still pending.</p>
+                        <ul class="ct-assure">
+                            <li><i class="fas fa-boxes-stacked"></i>Stock is checked again and reserved when you place the order</li>
+                            <li><i class="fas fa-truck-fast"></i>Follow every step in My Orders</li>
+                        </ul>
+                    </aside>
                 </div>
-            </div>
-        </main>
-    </div>
-    <script src="js/script.js"></script>
+            </form>
+        </div>
+    </main>
+
+    <?php include 'includes/footer.php'; ?>
 </body>
 </html>

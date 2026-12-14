@@ -1,6 +1,8 @@
 <?php
 // Debug script to check order status values
-session_start();
+// Developer page: only logged-in admins may open it (the guard also starts the session)
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
 require_once 'config/database.php';
 
 try {
@@ -21,8 +23,9 @@ try {
         echo "<td>" . $order['id'] . "</td>";
         echo "<td>" . $order['user_id'] . "</td>";
         echo "<td>₹" . number_format($order['total_amount'], 2) . "</td>";
-        echo "<td>" . htmlspecialchars($order['status']) . "</td>";
-        echo "<td>" . strlen($order['status']) . "</td>";
+        // status is a nullable column; ?? '' avoids PHP 8.1 "Deprecated: passing null" notices
+        echo "<td>" . htmlspecialchars($order['status'] ?? '') . "</td>";
+        echo "<td>" . strlen($order['status'] ?? '') . "</td>";
         echo "<td>" . var_export($order['status'], true) . "</td>";
         echo "<td>" . $order['created_at'] . "</td>";
         echo "</tr>";

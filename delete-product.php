@@ -1,4 +1,7 @@
 <?php
+// A supplier removes one of their products from the shop.
+// This is a "soft delete": the row stays (is_deleted = 1), so past orders keep their items and
+// prices, and an admin can restore it from Manage Products. The photo is kept for the same reason.
 session_start();
 require_once 'config/database.php';
 
@@ -16,30 +19,23 @@ if ($product_id <= 0) {
 }
 
 try {
-    // Get product details to delete image file
-    $stmt = $pdo->prepare("SELECT image FROM products WHERE id = ? AND supplier_id = ?");
+    $stmt = $pdo->prepare("UPDATE products SET is_deleted = 1, deleted_at = NOW()
+                           WHERE id = ? AND supplier_id = ? AND COALESCE(is_deleted, 0) = 0");
     $stmt->execute([$product_id, $_SESSION['user_id']]);
-    $product = $stmt->fetch(PDO::FETCH_ASSOC);
 
-    if (!$product) {
+    if ($stmt->rowCount() === 0) {
         header('Location: product-list.php?error=Product not found');
         exit();
     }
 
-    // Delete the product
-    $stmt = $pdo->prepare("DELETE FROM products WHERE id = ? AND supplier_id = ?");
-    $stmt->execute([$product_id, $_SESSION['user_id']]);
+    // Nobody can buy it any more, so take it out of every shopper's cart
+    $pdo->prepare("DELETE FROM cart WHERE product_id = ?")->execute([$product_id]);
 
-    // Delete image file if it exists
-    if ($product['image'] && file_exists($product['image'])) {
-        unlink($product['image']);
-    }
-
-    header('Location: product-list.php?success=Product deleted successfully');
+    header('Location: product-list.php?success=' . urlencode('Product removed from your shop. Past orders still show it, and an admin can restore it if needed.'));
     exit();
 
 } catch (PDOException $e) {
+    error_log('Delete product failed: ' . $e->getMessage());
     header('Location: product-list.php?error=Failed to delete product');
     exit();
 }
-?>

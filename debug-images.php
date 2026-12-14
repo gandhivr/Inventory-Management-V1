@@ -1,12 +1,10 @@
 <?php
 // Debug script to check image paths and file existence
-session_start();
+// Developer page: it shows server paths, so only logged-in admins may open it
+// (before, any logged-in role could). The guard also starts the session.
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
 require_once 'config/database.php';
-
-// Check if user is logged in (allow all roles)
-if (!isset($_SESSION['user_id'])) {
-    die("Please login first. <a href='login.php'>Go to Login</a>");
-}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -159,9 +157,11 @@ if (!isset($_SESSION['user_id'])) {
                     echo "<tr>";
                     echo "<td><strong>MIME Type</strong></td>";
                     $mime = mime_content_type($product['image']);
+                    // SVG is no longer an allowed upload (SVG files can contain scripts),
+                    // so an SVG product image is reported as unusual here
                     $validMimeTypes = [
                         'image/jpeg', 'image/jpg', 'image/png', 'image/gif',
-                        'image/webp', 'image/bmp', 'image/x-windows-bmp', 'image/svg+xml',
+                        'image/webp', 'image/bmp', 'image/x-windows-bmp',
                         'image/tiff', 'image/x-tiff'
                     ];
                     if (in_array($mime, $validMimeTypes)) {

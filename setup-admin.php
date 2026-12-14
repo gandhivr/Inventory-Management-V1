@@ -1,3 +1,9 @@
+<?php
+// Setup page guard: open on a fresh install (no admin account yet) or to logged-in admins only.
+// It reads the settings from config/database.php without running it (that file dies when the database is missing).
+require_once __DIR__ . '/config/dev-guard.php';
+require_setup_access();
+?>
 <!DOCTYPE html>
 <html lang="en">
 <head>

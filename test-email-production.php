@@ -6,10 +6,13 @@
  * SECURITY: Set a password below and delete this file after testing!
  */
 
+// Developer page: only logged-in admins may open it.
+// The guard also starts the session, so this page no longer calls session_start() itself.
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 // SET YOUR TEST PASSWORD HERE
 define('TEST_PASSWORD', 'test123'); // Change this!
-
-session_start();
 
 // Check password
 if (!isset($_SESSION['email_test_auth'])) {
@@ -45,7 +48,7 @@ if (!isset($_SESSION['email_test_auth'])) {
                     <button type="submit">Access Test</button>
                 </form>
                 <p style="color: #666; font-size: 14px; margin-top: 20px;">
-                    Password is set in the PHP file (line 9)
+                    Password is set in the PHP file (TEST_PASSWORD, line 15)
                 </p>
             </div>
         </body>

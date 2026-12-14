@@ -4,6 +4,10 @@
  * This will actually send an email via SendGrid API
  */
 
+// Developer page: opening it sends a real email, so only logged-in admins may open it
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 // SendGrid Configuration
 define('SENDGRID_API_KEY', getenv('SENDGRID_API_KEY') ?: 'YOUR_SENDGRID_API_KEY_HERE');
 define('SENDGRID_FROM_EMAIL', 'vrajgandhi06@gmail.com');

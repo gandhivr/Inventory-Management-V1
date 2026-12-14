@@ -13,7 +13,10 @@
 define('SMTP_HOST', 'smtp.gmail.com');
 define('SMTP_PORT', 587);
 define('SMTP_USERNAME', 'vrajgandhi06@gmail.com'); // Your Gmail address
-define('SMTP_PASSWORD', 'xagbrnmdobquhcix'); // Gmail App Password (NOT your regular password)
+// SECURITY: the Gmail App Password must come from the SMTP_PASSWORD environment variable,
+// or be pasted here ONLY in your local copy - never commit a real password to Git.
+// (Same pattern as SENDGRID_API_KEY in config/email-sendgrid.php)
+define('SMTP_PASSWORD', getenv('SMTP_PASSWORD') ?: 'YOUR_GMAIL_APP_PASSWORD'); // Gmail App Password (NOT your regular password)
 define('SMTP_FROM_EMAIL', 'vrajgandhi06@gmail.com');
 define('SMTP_FROM_NAME', 'Inventory Management System');
 

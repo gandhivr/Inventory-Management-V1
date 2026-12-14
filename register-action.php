@@ -147,7 +147,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } elseif ($role === 'supplier') {
             // Create supplier profile record linked to user account
             // FIXED - exact column names matching database schema
-            $stmt_supplier = $pdo->prepare("INSERT INTO supplier_profile (user_id, company_name, address, phone) VALUES (?, ?, ?, ?)");
+            // New stores start as 'pending': their products stay out of the shop until an admin approves them
+            $stmt_supplier = $pdo->prepare("INSERT INTO supplier_profile (user_id, company_name, address, phone, approval_status) VALUES (?, ?, ?, ?, 'pending')");
             $stmt_supplier->execute([$user_id, $supplier_company, $supplier_address, $supplier_phone]);
         }
 
@@ -157,9 +158,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         // Auto-login the user after successful registration
         // Store user information in session for immediate access
+        session_regenerate_id(true); // new session id for the new login (stops session fixation)
         $_SESSION['user_id'] = $user_id; // Store user ID for future requests
         $_SESSION['username'] = $username; // Store username for display
         $_SESSION['role'] = $role; // Store role for permission checking
+
+        // A guest clicked "Add to cart" before registering as a buyer: add that item and show the cart
+        require_once 'includes/store.php';
+        $pending = store_take_pending_cart($pdo);
+        if ($pending !== null) {
+            header('Location: cart.php?' . ($pending[0] ? 'success=' : 'error=') . urlencode('Welcome! ' . $pending[1]));
+            exit();
+        }
+
+        require_once 'includes/activity.php';
+        activity_log($pdo, 'user.register', 'user', (int) $user_id, ucfirst($role) . ' account created' . ($role === 'supplier' ? ' (store waiting for approval)' : ''));
+
+        if ($role === 'supplier') {
+            header('Location: supplier-dashboard.php?success=' . urlencode('Welcome! Your seller account is ready. An admin will review your store soon; you can add products now and they will appear in the shop once your store is approved.'));
+            exit();
+        }
 
         // Redirect to main page with success message
         header('Location: index.php?success=' . urlencode('Registration successful! Welcome to the platform.'));

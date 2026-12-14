@@ -78,13 +78,15 @@ try {
         // Write each order as a CSV row
         // number_format() adds thousands separator and 2 decimal places
         // ucfirst() capitalizes first letter of status
+        // (the status column allows NULL, and ucfirst(NULL) would write a "Deprecated"
+        //  notice into the CSV, so NULL is turned into an empty string first)
         // date() formats timestamp to readable date
         fputcsv($output, [
             $order['id'],                                           // Order ID
             $order['buyer_name'],                                   // Buyer's username
             $order['items'],                                        // Concatenated item list
             number_format($order['total_amount'], 2),              // Formatted price
-            ucfirst($order['status']),                             // Capitalized status
+            ucfirst($order['status'] ?? ''),                       // Capitalized status
             date('Y-m-d H:i:s', strtotime($order['created_at']))  // Formatted date
         ]);
     }

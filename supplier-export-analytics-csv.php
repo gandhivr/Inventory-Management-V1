@@ -1,6 +1,8 @@
 <?php
 session_start();
 require_once 'config/database.php';
+// Shared report queries (same numbers as supplier-analytics.php)
+require_once 'includes/report-data.php';
 
 // Check if user is logged in and is a supplier
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'supplier') {
@@ -8,72 +10,22 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'supplier') {
     exit();
 }
 
-$supplier_id = $_SESSION['user_id'];
+$supplier_id = (int) $_SESSION['user_id'];
 $supplier_name = $_SESSION['username'];
 
-// Get date range from request or default to last 90 days
-$start_date = isset($_GET['start_date']) ? $_GET['start_date'] : date('Y-m-d', strtotime('-90 days'));
-$end_date = isset($_GET['end_date']) ? $_GET['end_date'] : date('Y-m-d', strtotime('+1 day'));
+// Report period (default: last 90 days up to today, both days included; only real Y-m-d dates)
+[$start_date, $end_date] = report_dates($pdo, 90);
 
+// Only this seller's own items are counted. Revenue = delivered (completed) orders.
 try {
-    // Get product performance data
-    $product_performance = $pdo->prepare("
-        SELECT 
-            p.id,
-            p.name,
-            p.price,
-            p.stock_quantity,
-            COALESCE(SUM(CASE WHEN o.status = 'completed' THEN oi.quantity ELSE 0 END), 0) as total_sold,
-            COALESCE(SUM(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price ELSE 0 END), 0) as total_revenue,
-            COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN oi.order_id END) as order_count,
-            p.created_at
-        FROM products p
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id AND o.created_at BETWEEN ? AND ?
-        WHERE p.supplier_id = ? AND p.is_deleted = 0
-        GROUP BY p.id
-        ORDER BY total_revenue DESC
-    ");
-    $product_performance->execute([$start_date, $end_date, $supplier_id]);
-    $products = $product_performance->fetchAll(PDO::FETCH_ASSOC);
+    // Every active product with its sales in the period
+    $products = report_seller_products($pdo, $supplier_id, $start_date, $end_date);
 
-    // Get monthly sales data
-    $monthly_sales = $pdo->prepare("
-        SELECT 
-            DATE_FORMAT(o.created_at, '%Y-%m') as month,
-            COUNT(DISTINCT o.id) as orders,
-            COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN o.id END) as completed_orders,
-            SUM(CASE WHEN o.status = 'completed' THEN oi.quantity ELSE 0 END) as items_sold,
-            SUM(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price ELSE 0 END) as revenue
-        FROM orders o
-        JOIN order_items oi ON o.id = oi.order_id
-        JOIN products p ON oi.product_id = p.id
-        WHERE p.supplier_id = ? 
-        AND o.created_at >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
-        GROUP BY DATE_FORMAT(o.created_at, '%Y-%m')
-        ORDER BY month ASC
-    ");
-    $monthly_sales->execute([$supplier_id]);
-    $monthly_data = $monthly_sales->fetchAll(PDO::FETCH_ASSOC);
+    // Monthly sales trend, last 12 calendar months
+    $monthly_data = report_seller_monthly($pdo, $supplier_id, 12);
 
-    // Get summary statistics
-    $summary_stats = $pdo->prepare("
-        SELECT 
-            (SELECT COUNT(*) FROM products WHERE supplier_id = ? AND is_deleted = 0) as total_products,
-            (SELECT COUNT(*) FROM products WHERE supplier_id = ? AND is_deleted = 0 AND stock_quantity > 0) as in_stock_products,
-            (SELECT COUNT(*) FROM products WHERE supplier_id = ? AND is_deleted = 0 AND stock_quantity = 0) as out_of_stock_products,
-            COUNT(DISTINCT o.id) as total_orders,
-            COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN o.id END) as completed_orders,
-            COALESCE(SUM(CASE WHEN o.status = 'completed' THEN oi.quantity ELSE 0 END), 0) as total_items_sold,
-            COALESCE(SUM(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price ELSE 0 END), 0) as total_revenue,
-            COALESCE(AVG(CASE WHEN o.status = 'completed' THEN oi.quantity * oi.price END), 0) as avg_order_value
-        FROM products p
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id AND o.created_at BETWEEN ? AND ?
-        WHERE p.supplier_id = ? AND p.is_deleted = 0
-    ");
-    $summary_stats->execute([$supplier_id, $supplier_id, $supplier_id, $start_date, $end_date, $supplier_id]);
-    $summary = $summary_stats->fetch(PDO::FETCH_ASSOC);
+    // Summary for the period
+    $summary = report_seller_summary($pdo, $supplier_id, $start_date, $end_date);
 
     // Set headers for CSV download
     header('Content-Type: text/csv; charset=utf-8');
@@ -100,9 +52,9 @@ try {
     fputcsv($output, ['Out of Stock Products', $summary['out_of_stock_products']]);
     fputcsv($output, ['Total Orders', $summary['total_orders']]);
     fputcsv($output, ['Completed Orders', $summary['completed_orders']]);
-    fputcsv($output, ['Total Items Sold', $summary['total_items_sold']]);
-    fputcsv($output, ['Total Revenue (₹)', number_format($summary['total_revenue'], 2)]);
-    fputcsv($output, ['Average Order Value (₹)', number_format($summary['avg_order_value'], 2)]);
+    fputcsv($output, ['Total Items Sold (delivered orders)', $summary['total_items_sold']]);
+    fputcsv($output, ['Total Revenue (₹, delivered orders)', number_format($summary['total_revenue'], 2)]);
+    fputcsv($output, ['Average Order Value (₹, delivered orders)', number_format($summary['avg_order_value'], 2)]);
     fputcsv($output, []);
     
     // Product Performance Section
@@ -139,6 +91,6 @@ try {
     exit();
 
 } catch (PDOException $e) {
-    die('Error: ' . $e->getMessage());
+    die('Error: ' . htmlspecialchars($e->getMessage()));
 }
 ?>

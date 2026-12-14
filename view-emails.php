@@ -4,7 +4,13 @@
  * Shows emails that were "sent" on localhost
  */
 
-// Security: Only allow access from localhost
+// Developer page: only logged-in admins may open it.
+// The localhost check below alone is not enough, because behind a hosting proxy
+// REMOTE_ADDR can be 127.0.0.1 for every visitor (and the log holds buyer names and emails).
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
+// Security: Only allow access from localhost (extra check, kept as before)
 $allowed_ips = ['127.0.0.1', '::1'];
 if (!in_array($_SERVER['REMOTE_ADDR'], $allowed_ips)) {
     die('Access denied. This script can only be run from localhost.');

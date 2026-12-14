@@ -1,11 +1,9 @@
 <?php
 // Quick check for product ID 17 (Reebok Classic Leather)
-session_start();
+// Developer page: only logged-in admins may open it (the guard also starts the session)
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
 require_once 'config/database.php';
-
-if (!isset($_SESSION['user_id'])) {
-    die("Please login first.");
-}
 
 $product_id = 17; // The product from your screenshot
 

@@ -1,6 +1,7 @@
 <?php
 session_start();
 require_once 'config/database.php';
+require_once 'includes/report-data.php';
 
 // Check if user is logged in and is an admin
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
@@ -10,123 +11,20 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
 
 $admin_name = $_SESSION['username'];
 
-// Get date range from request or default to last 90 days
-$start_date = isset($_GET['start_date']) ? $_GET['start_date'] : date('Y-m-d', strtotime('-90 days'));
-$end_date = isset($_GET['end_date']) ? $_GET['end_date'] : date('Y-m-d', strtotime('+1 day'));
+// Report period (default: last 90 days up to today, both days included; only real Y-m-d dates)
+[$start_date, $end_date] = report_dates($pdo, 90);
 
+// Same functions as reports.php, so the PDF always shows the page's numbers.
+// Revenue = delivered (completed) orders; sales booked = all orders except cancelled.
 try {
-    // Sales Report Data
-    $sales_stmt = $pdo->prepare("
-        SELECT 
-            DATE(created_at) as date,
-            COUNT(*) as orders_count,
-            SUM(CASE WHEN status = 'completed' THEN total_amount ELSE 0 END) as daily_revenue,
-            COUNT(CASE WHEN status = 'completed' THEN 1 END) as completed_count,
-            COUNT(CASE WHEN status = 'pending' THEN 1 END) as pending_count,
-            COUNT(CASE WHEN status = 'cancelled' THEN 1 END) as cancelled_count
-        FROM orders 
-        WHERE created_at BETWEEN ? AND ?
-        GROUP BY DATE(created_at)
-        ORDER BY date DESC
-        LIMIT 30
-    ");
-    $sales_stmt->execute([$start_date, $end_date]);
-    $sales_data = $sales_stmt->fetchAll(PDO::FETCH_ASSOC);
-
-    // Top Products Report
-    $products_stmt = $pdo->prepare("
-        SELECT 
-            p.name,
-            p.price,
-            SUM(oi.quantity) as total_sold,
-            SUM(oi.quantity * oi.price) as revenue,
-            COUNT(DISTINCT oi.order_id) as order_count
-        FROM products p
-        JOIN order_items oi ON p.id = oi.product_id
-        JOIN orders o ON oi.order_id = o.id
-        WHERE o.created_at BETWEEN ? AND ?
-        AND o.status = 'completed'
-        GROUP BY p.id
-        ORDER BY total_sold DESC
-        LIMIT 15
-    ");
-    $products_stmt->execute([$start_date, $end_date]);
-    $top_products = $products_stmt->fetchAll(PDO::FETCH_ASSOC);
-
-    // Top Suppliers Report
-    $suppliers_stmt = $pdo->prepare("
-        SELECT 
-            u.username as supplier_name,
-            u.email,
-            COUNT(DISTINCT p.id) as products_count,
-            COALESCE(SUM(oi.quantity), 0) as total_items_sold,
-            COALESCE(SUM(oi.quantity * oi.price), 0) as total_revenue
-        FROM users u
-        JOIN products p ON u.id = p.supplier_id AND p.is_deleted = 0
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id AND o.status = 'completed' AND o.created_at BETWEEN ? AND ?
-        WHERE u.role = 'supplier'
-        GROUP BY u.id
-        ORDER BY total_revenue DESC
-        LIMIT 10
-    ");
-    $suppliers_stmt->execute([$start_date, $end_date]);
-    $top_suppliers = $suppliers_stmt->fetchAll(PDO::FETCH_ASSOC);
-
-    // Top Buyers Report
-    $buyers_stmt = $pdo->prepare("
-        SELECT 
-            u.username as buyer_name,
-            u.email,
-            COUNT(DISTINCT o.id) as orders_count,
-            SUM(o.total_amount) as total_spent,
-            AVG(o.total_amount) as avg_order_value
-        FROM users u
-        JOIN orders o ON u.id = o.user_id
-        WHERE u.role = 'buyer'
-        AND o.created_at BETWEEN ? AND ?
-        AND o.status = 'completed'
-        GROUP BY u.id
-        ORDER BY total_spent DESC
-        LIMIT 10
-    ");
-    $buyers_stmt->execute([$start_date, $end_date]);
-    $top_buyers = $buyers_stmt->fetchAll(PDO::FETCH_ASSOC);
-
-    // Summary Statistics
-    $summary_stmt = $pdo->prepare("
-        SELECT 
-            COUNT(DISTINCT o.id) as total_orders,
-            SUM(CASE WHEN o.status = 'completed' THEN o.total_amount ELSE 0 END) as total_revenue,
-            AVG(CASE WHEN o.status = 'completed' THEN o.total_amount ELSE NULL END) as avg_order_value,
-            COUNT(DISTINCT o.user_id) as unique_customers,
-            SUM(CASE WHEN o.status = 'completed' THEN oi.quantity ELSE 0 END) as total_items_sold,
-            COUNT(DISTINCT CASE WHEN o.status = 'completed' THEN o.id END) as completed_orders,
-            COUNT(DISTINCT CASE WHEN o.status = 'pending' THEN o.id END) as pending_orders,
-            COUNT(DISTINCT CASE WHEN o.status = 'cancelled' THEN o.id END) as cancelled_orders
-        FROM orders o
-        LEFT JOIN order_items oi ON o.id = oi.order_id
-        WHERE o.created_at BETWEEN ? AND ?
-    ");
-    $summary_stmt->execute([$start_date, $end_date]);
-    $summary = $summary_stmt->fetch(PDO::FETCH_ASSOC);
-
-    // Order Status Distribution
-    $status_stmt = $pdo->prepare("
-        SELECT 
-            status,
-            COUNT(*) as count,
-            SUM(total_amount) as revenue
-        FROM orders 
-        WHERE created_at BETWEEN ? AND ?
-        GROUP BY status
-        ORDER BY count DESC
-    ");
-    $status_stmt->execute([$start_date, $end_date]);
-    $order_status = $status_stmt->fetchAll(PDO::FETCH_ASSOC);
-
+    $sales_data = report_daily($pdo, $start_date, $end_date, 30);
+    $top_products = report_top_products($pdo, $start_date, $end_date, 15);
+    $top_suppliers = report_top_suppliers($pdo, $start_date, $end_date, 10);
+    $top_buyers = report_top_buyers($pdo, $start_date, $end_date, 10);
+    $summary = report_summary($pdo, $start_date, $end_date);
+    $order_status = report_status_breakdown($pdo, $start_date, $end_date);
 } catch (PDOException $e) {
-    die('Error: ' . $e->getMessage());
+    die('Error: ' . htmlspecialchars($e->getMessage()));
 }
 
 // Generate HTML for PDF
@@ -235,6 +133,8 @@ ob_start();
         .status-completed { background: #d1fae5; color: #065f46; }
         .status-pending { background: #fef3c7; color: #92400e; }
         .status-processing { background: #dbeafe; color: #1e40af; }
+        /* shipped was missing, so shipped orders had an unstyled badge */
+        .status-shipped { background: #ede9fe; color: #5b21b6; }
         .status-cancelled { background: #fee2e2; color: #991b1b; }
     </style>
 </head>
@@ -255,11 +155,15 @@ ob_start();
             </div>
             <div class="summary-item">
                 <h3>₹<?php echo number_format($summary['total_revenue'], 2); ?></h3>
-                <p>Total Revenue</p>
+                <p>Total Revenue (delivered orders)</p>
+            </div>
+            <div class="summary-item">
+                <h3>₹<?php echo number_format($summary['sales_booked'], 2); ?></h3>
+                <p>Sales Booked (all except cancelled)</p>
             </div>
             <div class="summary-item">
                 <h3>₹<?php echo number_format($summary['avg_order_value'], 2); ?></h3>
-                <p>Avg Order Value</p>
+                <p>Avg Order Value (delivered)</p>
             </div>
             <div class="summary-item">
                 <h3><?php echo number_format($summary['unique_customers']); ?></h3>
@@ -267,7 +171,7 @@ ob_start();
             </div>
             <div class="summary-item">
                 <h3><?php echo number_format($summary['total_items_sold']); ?></h3>
-                <p>Items Sold</p>
+                <p>Items Sold (delivered)</p>
             </div>
             <div class="summary-item">
                 <h3><?php echo number_format($summary['completed_orders']); ?></h3>
@@ -276,6 +180,15 @@ ob_start();
             <div class="summary-item">
                 <h3><?php echo number_format($summary['pending_orders']); ?></h3>
                 <p>Pending</p>
+            </div>
+            <!-- Processing and shipped orders were not shown before -->
+            <div class="summary-item">
+                <h3><?php echo number_format($summary['processing_orders']); ?></h3>
+                <p>Processing</p>
+            </div>
+            <div class="summary-item">
+                <h3><?php echo number_format($summary['shipped_orders']); ?></h3>
+                <p>Shipped</p>
             </div>
             <div class="summary-item">
                 <h3><?php echo number_format($summary['cancelled_orders']); ?></h3>
@@ -290,7 +203,8 @@ ob_start();
             <tr>
                 <th>Status</th>
                 <th>Count</th>
-                <th>Revenue</th>
+                <!-- Order value per status; only the Completed row is revenue -->
+                <th>Order Value</th>
                 <th>Percentage</th>
             </tr>
         </thead>
@@ -299,11 +213,13 @@ ob_start();
             $total_status_orders = array_sum(array_column($order_status, 'count'));
             foreach ($order_status as $status): 
                 $percentage = $total_status_orders > 0 ? ($status['count'] / $total_status_orders) * 100 : 0;
+                // status column can be NULL; ?? '' avoids PHP 8.1 "Deprecated" warnings
+                $status_name = strtolower($status['status'] ?? '');
             ?>
                 <tr>
                     <td>
-                        <span class="status-badge status-<?php echo strtolower($status['status']); ?>">
-                            <?php echo ucfirst($status['status']); ?>
+                        <span class="status-badge status-<?php echo $status_name; ?>">
+                            <?php echo $status_name !== '' ? ucfirst($status_name) : 'Unknown'; ?>
                         </span>
                     </td>
                     <td><strong><?php echo number_format($status['count']); ?></strong></td>
@@ -359,7 +275,7 @@ ob_start();
                 <tr <?php echo $index < 3 ? 'class="highlight"' : ''; ?>>
                     <td><strong><?php echo $index + 1; ?></strong></td>
                     <td><?php echo htmlspecialchars($supplier['supplier_name']); ?></td>
-                    <td style="font-size: 9px;"><?php echo htmlspecialchars($supplier['email']); ?></td>
+                    <td style="font-size: 9px;"><?php echo htmlspecialchars($supplier['email'] ?? ''); // email column can be NULL ?></td>
                     <td><?php echo number_format($supplier['products_count']); ?></td>
                     <td><?php echo number_format($supplier['total_items_sold']); ?></td>
                     <td><strong>₹<?php echo number_format($supplier['total_revenue'], 2); ?></strong></td>
@@ -385,7 +301,7 @@ ob_start();
                 <tr <?php echo $index < 3 ? 'class="highlight"' : ''; ?>>
                     <td><strong><?php echo $index + 1; ?></strong></td>
                     <td><?php echo htmlspecialchars($buyer['buyer_name']); ?></td>
-                    <td style="font-size: 9px;"><?php echo htmlspecialchars($buyer['email']); ?></td>
+                    <td style="font-size: 9px;"><?php echo htmlspecialchars($buyer['email'] ?? ''); // email column can be NULL ?></td>
                     <td><?php echo number_format($buyer['orders_count']); ?></td>
                     <td><strong>₹<?php echo number_format($buyer['total_spent'], 2); ?></strong></td>
                     <td>₹<?php echo number_format($buyer['avg_order_value'], 2); ?></td>
@@ -402,6 +318,9 @@ ob_start();
                 <th>Total Orders</th>
                 <th>Completed</th>
                 <th>Pending</th>
+                <!-- Processing and shipped columns added so the status columns add up to Total Orders -->
+                <th>Processing</th>
+                <th>Shipped</th>
                 <th>Cancelled</th>
                 <th>Revenue</th>
             </tr>
@@ -413,6 +332,8 @@ ob_start();
                     <td><?php echo $day['orders_count']; ?></td>
                     <td><?php echo $day['completed_count']; ?></td>
                     <td><?php echo $day['pending_count']; ?></td>
+                    <td><?php echo $day['processing_count']; ?></td>
+                    <td><?php echo $day['shipped_count']; ?></td>
                     <td><?php echo $day['cancelled_count']; ?></td>
                     <td><strong>₹<?php echo number_format($day['daily_revenue'], 2); ?></strong></td>
                 </tr>

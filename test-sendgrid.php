@@ -4,9 +4,13 @@
  * Test your SendGrid configuration
  */
 
+// Developer page: only logged-in admins may open it.
+// The guard also starts the session, so this page no longer calls session_start() itself.
+require_once __DIR__ . '/config/dev-guard.php';
+require_admin_dev_access();
+
 // Simple password protection
 $password = 'test123';
-session_start();
 
 if (!isset($_SESSION['auth']) && (!isset($_POST['pass']) || $_POST['pass'] !== $password)) {
     ?>

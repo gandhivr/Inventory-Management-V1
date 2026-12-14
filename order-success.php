@@ -1,386 +1,144 @@
 <?php
-// Start PHP session to access user authentication and maintain login state
-// This enables access to $_SESSION variables containing user ID, role, and other login data
-// Essential for verifying buyer permissions and order ownership
+/**
+ * "Order placed" page, shown right after checkout (buyers only, their own orders only).
+ * Shows the order number, the tracking timeline (starts at "Order placed"),
+ * the delivery address, the items and what happens next.
+ */
 session_start();
-
-// Include database connection file containing PDO configuration
-// PDO (PHP Data Objects) provides secure database access with prepared statement support
-// This file contains database credentials and establishes the $pdo connection object
 require_once 'config/database.php';
+require_once 'includes/address-helpers.php';
+require_once 'includes/store.php';
+require_once 'includes/orders.php';
 
-// Check if user is logged in and is a buyer
-// This implements strict role-based access control for buyer-only functionality
-// Unlike admin systems, this restricts access to buyers only, not all authenticated users
-if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'buyer') {
-    // Redirect unauthorized users (non-buyers or unauthenticated) to login page
-    // This prevents suppliers, admins, and anonymous users from accessing buyer order details
+if (!isset($_SESSION['user_id']) || ($_SESSION['role'] ?? '') !== 'buyer') {
     header('Location: login.php');
-    exit(); // Stop script execution immediately after redirect
-}
-
-// Extract and validate order ID from URL parameter
-// intval() safely converts string input to integer, returning 0 for invalid/malicious input
-// This prevents SQL injection attacks and handles non-numeric parameters gracefully
-$order_id = isset($_GET['order_id']) ? intval($_GET['order_id']) : 0;
-
-// Validate that we have a legitimate positive order ID
-// Zero or negative values indicate missing, invalid, or potentially malicious order ID
-// This validation prevents unnecessary database queries for invalid requests
-if ($order_id <= 0) {
-    // Redirect to homepage if invalid or missing order ID
-    // Provides consistent user experience for invalid requests
-    header('Location: index.php');
     exit();
 }
 
-// Get order details
-// This section fetches comprehensive order information with security restrictions
-// Ensures buyers can only access their own orders, not other buyers' orders
-try {
-    // Complex query joining multiple tables to get complete order information
-    // LEFT JOIN ensures order shows even if some related data is missing
-    $stmt = $pdo->prepare("
-        SELECT o.*, oi.product_id, oi.quantity, oi.price, p.name as product_name
-        FROM orders o
-        LEFT JOIN order_items oi ON o.id = oi.order_id
-        LEFT JOIN products p ON oi.product_id = p.id
-        WHERE o.id = ? AND o.user_id = ?
-    ");
-    // Execute query with both order ID and current user ID for security
-    // The user_id check ensures buyers can only see their own orders
-    // This is critical security measure preventing unauthorized order access
-    $stmt->execute([$order_id, $_SESSION['user_id']]);
-    
-    // Fetch all matching records as associative array
-    // fetchAll() returns array of arrays, each representing one order item
-    // If order has multiple items, we get multiple rows with same order info
-    $order_data = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$user_id = (int) $_SESSION['user_id'];
+$role = 'buyer';
+$order_id = isset($_GET['order_id']) && is_scalar($_GET['order_id']) ? (int) $_GET['order_id'] : 0;
+if ($order_id <= 0) {
+    header('Location: buyer-orders.php');
+    exit();
+}
+ensureOrderShippingColumns($pdo);
 
-    // Check if any order data was found
-    // empty() returns true if no records found or user lacks permission
-    if (empty($order_data)) {
-        // Order not found or doesn't belong to current buyer - redirect to homepage
-        // This handles both non-existent orders and unauthorized access attempts
-        header('Location: index.php');
+try {
+    $stmt = $pdo->prepare("SELECT o.*, u.name AS buyer_full_name, bp.address AS profile_address, bp.phone AS profile_phone
+                           FROM orders o
+                           JOIN users u ON u.id = o.user_id
+                           LEFT JOIN buyer_profile bp ON bp.user_id = o.user_id
+                           WHERE o.id = ? AND o.user_id = ?");
+    $stmt->execute([$order_id, $user_id]);
+    $order = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$order) {
+        header('Location: buyer-orders.php?' . http_build_query(['error' => 'Order not found.']));
         exit();
     }
 
-    // Extract order information and items from query results
-    // Since all rows contain same order info, use first row for order details
-    $order = $order_data[0]; // Basic order information (date, total, status, etc.)
-    
-    // All rows contain order item information, so assign entire array
-    // Each element represents one product/item within the order
-    $order_items = $order_data; // Complete list of items in this order
-
+    $stmt = $pdo->prepare("SELECT oi.product_id, oi.quantity, oi.price, p.name, p.image,
+                                  COALESCE(NULLIF(sp.company_name, ''), u.username) AS store_name
+                           FROM order_items oi
+                           JOIN products p ON p.id = oi.product_id
+                           JOIN users u ON u.id = p.supplier_id
+                           LEFT JOIN supplier_profile sp ON sp.user_id = u.id
+                           WHERE oi.order_id = ?
+                           ORDER BY oi.id");
+    $stmt->execute([$order_id]);
+    $order_items = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    $timeline = order_timeline($pdo, $order);
 } catch (PDOException $e) {
-    // Handle any database errors gracefully without exposing technical details
-    // PDOException catches connection failures, query errors, constraint violations
-    // Redirect to safe page rather than displaying error details to user
-    header('Location: index.php');
+    header('Location: buyer-orders.php?' . http_build_query(['error' => 'We could not load that order.']));
     exit();
 }
+
+$ship_name = trim((string) ($order['shipping_name'] ?? '')) ?: trim((string) ($order['buyer_full_name'] ?? ''));
+$ship_phone = trim((string) ($order['shipping_phone'] ?? '')) ?: trim((string) ($order['profile_phone'] ?? ''));
+$ship_addr = trim((string) ($order['shipping_address'] ?? '')) ?: trim((string) ($order['profile_address'] ?? ''));
+$ship_notes = trim((string) ($order['delivery_notes'] ?? ''));
+$units = array_sum(array_map('intval', array_column($order_items, 'quantity')));
+$footer_categories = store_categories($pdo);
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Order Success - Inventory Management System</title>
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="css/base.css">
-    <link rel="stylesheet" href="css/unified-dashboard.css">
-    <style>
-        /* Order Success Page Styling */
-        .welcome {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1.5rem !important;
-            padding: 3rem 2rem !important;
-            border: 1px solid rgba(16, 185, 129, 0.3) !important;
-            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04) !important;
-            text-align: center !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        .welcome h2 {
-            color: #10b981 !important;
-            font-size: 2.5rem !important;
-            font-weight: 800 !important;
-            margin-bottom: 1rem !important;
-            display: flex !important;
-            align-items: center !important;
-            justify-content: center !important;
-            gap: 0.75rem !important;
-        }
-        
-        .welcome p {
-            color: #cbd5e1 !important;
-            font-size: 1.1rem !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        .order-info-grid {
-            display: grid !important;
-            grid-template-columns: 1fr 1fr !important;
-            gap: 2rem !important;
-            margin-top: 2rem !important;
-            text-align: left !important;
-        }
-        
-        .info-card {
-            background: rgba(16, 185, 129, 0.1) !important;
-            padding: 2rem !important;
-            border-radius: 1rem !important;
-            border-left: 4px solid #10b981 !important;
-            backdrop-filter: blur(10px) !important;
-        }
-        
-        .info-card:nth-child(2) {
-            background: rgba(59, 130, 246, 0.1) !important;
-            border-left-color: #3b82f6 !important;
-        }
-        
-        .info-card strong {
-            color: #cbd5e1 !important;
-            font-size: 0.9rem !important;
-            font-weight: 600 !important;
-            text-transform: uppercase !important;
-            letter-spacing: 0.05em !important;
-            display: block !important;
-            margin-bottom: 0.5rem !important;
-        }
-        
-        .info-card p {
-            margin: 0 !important;
-            font-size: 1.5rem !important;
-            font-weight: 700 !important;
-            color: #f8fafc !important;
-        }
-        
-        .order-details-card {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            padding: 2.5rem !important;
-            border-radius: 1.5rem !important;
-            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04) !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-        }
-        
-        .order-details-card h3 {
-            color: #f8fafc !important;
-            margin-bottom: 2rem !important;
-            font-size: 1.5rem !important;
-            font-weight: 700 !important;
-            display: flex !important;
-            align-items: center !important;
-            gap: 0.75rem !important;
-        }
-        
-        .table {
-            color: #f8fafc !important;
-            background: transparent !important;
-            width: 100% !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        .table th {
-            color: #f8fafc !important;
-            background: rgba(16, 185, 129, 0.1) !important;
-            border-color: rgba(16, 185, 129, 0.2) !important;
-            font-weight: 600 !important;
-            text-transform: uppercase !important;
-            font-size: 0.875rem !important;
-            padding: 1rem 0.75rem !important;
-        }
-        
-        .table td {
-            color: #f8fafc !important;
-            border-color: rgba(255, 255, 255, 0.05) !important;
-            padding: 1rem 0.75rem !important;
-            vertical-align: middle !important;
-        }
-        
-        .table tfoot th {
-            color: #10b981 !important;
-            font-size: 1.1rem !important;
-            font-weight: 700 !important;
-            border-top: 2px solid rgba(16, 185, 129, 0.3) !important;
-        }
-        
-        .btn {
-            font-weight: 600 !important;
-            padding: 0.75rem 1.5rem !important;
-            border-radius: 0.5rem !important;
-            border: none !important;
-            transition: all 0.3s ease !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            gap: 0.5rem !important;
-            font-size: 0.95rem !important;
-            text-decoration: none !important;
-        }
-        
-        .btn-success {
-            background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
-            color: white !important;
-        }
-        
-        .btn-success:hover {
-            background: linear-gradient(135deg, #059669 0%, #047857 100%) !important;
-            transform: translateY(-2px) !important;
-            box-shadow: 0 8px 15px rgba(16, 185, 129, 0.4) !important;
-            color: white !important;
-        }
-        
-        .btn-secondary {
-            background: linear-gradient(135deg, #6b7280 0%, #4b5563 100%) !important;
-            color: white !important;
-        }
-        
-        .btn-secondary:hover {
-            background: linear-gradient(135deg, #4b5563 0%, #374151 100%) !important;
-            transform: translateY(-2px) !important;
-            box-shadow: 0 8px 15px rgba(107, 114, 128, 0.4) !important;
-            color: white !important;
-        }
-        
-        .btn:not(.btn-success):not(.btn-secondary) {
-            background: linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%) !important;
-            color: white !important;
-        }
-        
-        .btn:not(.btn-success):not(.btn-secondary):hover {
-            background: linear-gradient(135deg, #1d4ed8 0%, #1e40af 100%) !important;
-            transform: translateY(-2px) !important;
-            box-shadow: 0 8px 15px rgba(59, 130, 246, 0.4) !important;
-            color: white !important;
-        }
-        
-        .action-buttons {
-            text-align: center !important;
-            margin-top: 2rem !important;
-            display: flex !important;
-            gap: 1rem !important;
-            justify-content: center !important;
-            flex-wrap: wrap !important;
-        }
-        
-        @media (max-width: 768px) {
-            .order-info-grid {
-                grid-template-columns: 1fr !important;
-                gap: 1rem !important;
-            }
-            
-            .welcome h2 {
-                font-size: 2rem !important;
-            }
-            
-            .action-buttons {
-                flex-direction: column !important;
-                align-items: center !important;
-            }
-        }
-    </style>
+    <title>Order #<?php echo $order_id; ?> placed - ProStock</title>
+    <?php store_head_assets(); ?>
 </head>
-<body>
-    <div class="container">
-        <header>
-            <div class="container">
-                <h1>Inventory Management System</h1>
-                <button class="menu-toggle" onclick="toggleMenu()">☰ Menu</button>
-                <nav id="mainNav">
-                    <span>Welcome, <?php echo htmlspecialchars($_SESSION['username']); ?> (Buyer)</span>
-                    <a href="index.php">🏠 Home</a>
-                    <a href="buyer-dashboard.php">📊 Dashboard</a>
-                    <a href="product-list.php">📦 Browse Products</a>
-                    <a href="buyer-orders.php">📋 My Orders</a>
-                    <a href="logout.php">🚪 Logout</a>
-                </nav>
-            </div>
-        </header>
+<body class="st-page">
+    <a class="st-skip" href="#main">Skip to content</a>
+    <?php include 'includes/navbar.php'; ?>
 
-        <main>
-            <div class="welcome">
-                <h2>
-                    <i class="fas fa-check-circle"></i> Order Completed Successfully!
-                </h2>
-                <p>Thank you for your purchase. Your order has been processed and will be prepared for delivery.</p>
-                <div class="order-info-grid">
-                    <div class="info-card">
-                        <strong>Order ID:</strong>
-                        <p>#<?php echo $order_id; ?></p>
-                    </div>
-                    <div class="info-card">
-                        <strong>Order Date:</strong>
-                        <p><?php echo date('F j, Y g:i A', strtotime($order['created_at'])); ?></p>
-                    </div>
+    <main id="main" class="st-main">
+        <div class="st-container">
+            <ol class="co-steps" aria-label="Checkout steps">
+                <li class="done"><span class="num"><i class="fas fa-check"></i></span> Cart</li>
+                <li class="done"><span class="num"><i class="fas fa-check"></i></span> Delivery</li>
+                <li class="now" aria-current="step"><span class="num">3</span> Done</li>
+            </ol>
+
+            <section class="os-hero" aria-labelledby="okTitle">
+                <span class="os-check"><i class="fas fa-check" aria-hidden="true"></i></span>
+                <h1 id="okTitle">Thank you! Your order is placed.</h1>
+                <p>We've sent it to the seller<?php echo count(array_unique(array_column($order_items, 'store_name'))) > 1 ? 's' : ''; ?>. You'll see each step below and in My Orders as it moves along.</p>
+                <div class="os-meta">
+                    <span>Order <strong>#<?php echo $order_id; ?></strong></span>
+                    <span>Placed <strong><?php echo date('j M Y, g:i A', strtotime($order['created_at'])); ?></strong></span>
+                    <span>Total <strong><?php echo store_money($order['total_amount']); ?></strong></span>
+                    <span>Status <?php echo order_status_badge($order['status']); ?></span>
+                </div>
+                <div class="os-track"><?php echo order_render_timeline($timeline); ?></div>
+                <div class="os-actions">
+                    <a href="order-details.php?id=<?php echo $order_id; ?>" class="st-btn st-btn-primary"><i class="fas fa-location-dot"></i> Track this order</a>
+                    <a href="product-list.php" class="st-btn st-btn-outline"><i class="fas fa-store"></i> Continue shopping</a>
+                </div>
+            </section>
+
+            <div class="os-grid">
+                <section class="st-card" aria-labelledby="itemsTitle">
+                    <h2 id="itemsTitle"><i class="fas fa-box-open"></i> Items (<?php echo $units; ?>)</h2>
+                    <?php foreach ($order_items as $it): $img = store_image($it['image'], true); ?>
+                        <div class="co-line">
+                            <span class="co-thumb"><?php if ($img): ?><img src="<?php echo store_e($img); ?>" alt="" loading="lazy" width="480" height="360"><?php else: ?><i class="fas fa-box-open"></i><?php endif; ?></span>
+                            <div>
+                                <a class="nm" href="product.php?id=<?php echo (int) $it['product_id']; ?>" style="color:inherit;text-decoration:none"><?php echo store_e($it['name']); ?></a>
+                                <small><?php echo (int) $it['quantity']; ?> &times; <?php echo store_money($it['price']); ?> &middot; <?php echo store_e($it['store_name']); ?></small>
+                            </div>
+                            <span class="amt"><?php echo store_money((float) $it['price'] * (int) $it['quantity']); ?></span>
+                        </div>
+                    <?php endforeach; ?>
+                    <div class="ct-row total"><span>Total (pay on delivery)</span><span><?php echo store_money($order['total_amount']); ?></span></div>
+                </section>
+
+                <div>
+                    <section class="st-card" aria-labelledby="addrTitle">
+                        <h2 id="addrTitle"><i class="fas fa-location-dot"></i> Delivering to</h2>
+                        <?php if ($ship_addr !== ''): ?>
+                            <div class="st-address">
+                                <strong><?php echo store_e($ship_name); ?></strong><?php if ($ship_phone !== ''): ?> &middot; <?php echo store_e($ship_phone); ?><?php endif; ?><br>
+                                <?php echo nl2br(store_e($ship_addr)); ?>
+                                <?php if ($ship_notes !== ''): ?><br><em><?php echo store_e($ship_notes); ?></em><?php endif; ?>
+                            </div>
+                        <?php else: ?>
+                            <p class="st-address">No delivery address on this order. <a href="buyer-profile.php">Add your address</a>.</p>
+                        <?php endif; ?>
+                    </section>
+                    <section class="st-card" aria-labelledby="nextTitle">
+                        <h2 id="nextTitle"><i class="fas fa-list-check"></i> What happens next</h2>
+                        <ul class="ct-assure" style="margin-top:0">
+                            <li><i class="fas fa-store"></i>The seller confirms and packs your order</li>
+                            <li><i class="fas fa-truck-fast"></i>You'll see "Shipped" when it's on the way</li>
+                            <li><i class="fas fa-ban"></i>Changed your mind? Cancel for free while it's still pending</li>
+                        </ul>
+                    </section>
                 </div>
             </div>
+        </div>
+    </main>
 
-            <div class="order-details-card">
-                <h3>
-                    <i class="fas fa-clipboard-list"></i> Order Details
-                </h3>
-                
-                <table class="table">
-                    <thead>
-                        <tr>
-                            <th>Product</th>
-                            <th>Quantity</th>
-                            <th>Price</th>
-                            <th>Subtotal</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php foreach ($order_items as $item): ?>
-                            <tr>
-                                <td><?php echo htmlspecialchars($item['product_name']); ?></td>
-                                <td><?php echo $item['quantity']; ?></td>
-                                <td>₹<?php echo number_format($item['price'], 2); ?></td>
-                                <td>₹<?php echo number_format($item['price'] * $item['quantity'], 2); ?></td>
-                            </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                    <tfoot>
-                        <tr>
-                            <th colspan="3">Total</th>
-                            <th>₹<?php echo number_format($order['total_amount'], 2); ?></th>
-                        </tr>
-                    </tfoot>
-                </table>
-
-                <div class="action-buttons">
-                    <a href="product-list.php" class="btn btn-success">
-                        <i class="fas fa-shopping-bag"></i> Continue Shopping
-                    </a>
-                    <a href="buyer-orders.php" class="btn">
-                        <i class="fas fa-list-alt"></i> View All Orders
-                    </a>
-                    <a href="buyer-dashboard.php" class="btn btn-secondary">
-                        <i class="fas fa-home"></i> Back to Dashboard
-                    </a>
-                </div>
-            </div>
-        </main>
-    </div>
-    <script src="js/script.js"></script>
-    <script>
-        function toggleMenu() {
-            const nav = document.getElementById('mainNav');
-            nav.classList.toggle('menu-open');
-        }
-        
-        // Close menu when clicking outside
-        document.addEventListener('click', function(event) {
-            const nav = document.getElementById('mainNav');
-            const toggle = document.querySelector('.menu-toggle');
-            
-            if (nav && toggle && !nav.contains(event.target) && !toggle.contains(event.target)) {
-                nav.classList.remove('menu-open');
-            }
-        });
-    </script>
+    <?php include 'includes/footer.php'; ?>
 </body>
 </html>

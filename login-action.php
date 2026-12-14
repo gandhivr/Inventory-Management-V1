@@ -5,6 +5,8 @@ session_start();
 
 // Include database connection file to access PDO object for user authentication
 require_once 'config/database.php';
+require_once 'includes/store.php'; // store_take_pending_cart(), store_safe_return()
+require_once 'includes/activity.php'; // activity_log() for admin sign-ins and failed sign-ins
 
 // Check if the form was submitted using POST method
 // This ensures the script only processes actual login form submissions
@@ -12,8 +14,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     
     // Sanitize and retrieve login credentials from POST request
     // trim() removes whitespace from beginning and end of username/email
-    $username = trim($_POST['username']); // Can be username or email
-    $password = $_POST['password']; // Password as entered by user
+    // ?? '' gives an empty string when a field is missing from the request, so PHP 8.1+
+    // prints no "Deprecated: trim()" notice and the empty check below shows the normal error
+    $username = trim($_POST['username'] ?? ''); // Can be username or email
+    $password = $_POST['password'] ?? ''; // Password as entered by user
 
     // Basic validation to ensure both fields are provided
     // empty() returns true for null, empty string, 0, false, etc.
@@ -50,19 +54,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit();
             }
             
-            // Login successful - Create user session
-            // Store essential user information in session variables for future requests
+            // Login successful - give the browser a new session id (stops session fixation),
+            // then store essential user information in session variables for future requests
+            session_regenerate_id(true);
             $_SESSION['user_id'] = $user['id']; // Store user's database ID
             $_SESSION['username'] = $user['username']; // Store username for display
             $_SESSION['role'] = $user['role']; // Store user role (admin, buyer, supplier) for permissions
+            if ($user['role'] === 'admin') {
+                activity_log($pdo, 'auth.admin_login', 'user', (int) $user['id']);
+            }
+
+            // A guest clicked "Add to cart" before signing in: add that item now and show the cart
+            $pending = store_take_pending_cart($pdo);
+            if ($pending !== null) {
+                header('Location: cart.php?' . ($pending[0] ? 'success=' : 'error=') . urlencode($pending[1]));
+                exit();
+            }
 
             // Check if there's a redirect parameter (for guests who tried to purchase)
-            $redirect = isset($_GET['redirect']) ? $_GET['redirect'] : 'index.php';
-            
+            $redirect = (isset($_GET['redirect']) && is_string($_GET['redirect'])) ? $_GET['redirect'] : 'index.php';
+
             // Sanitize redirect to prevent open redirect vulnerabilities
-            // Only allow redirects to local pages
-            $allowed_redirects = ['product-list.php', 'cart.php', 'checkout.php', 'index.php'];
-            if (!in_array($redirect, $allowed_redirects)) {
+            // Only allow redirects to our own shop pages (e.g. product.php?id=12) and checkout
+            if ($redirect !== 'checkout.php' && store_safe_return($redirect) === null) {
                 $redirect = 'index.php';
             }
             
@@ -73,6 +87,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             // Login failed - either user doesn't exist or password is incorrect
             // Don't specify which part failed for security reasons (prevents username enumeration)
+            activity_log($pdo, 'auth.login_failed', 'user', $user ? (int) $user['id'] : null,
+                'Wrong password or unknown account',
+                ['id' => null, 'name' => mb_substr((string) $username, 0, 60), 'role' => '']);
             header('Location: login.php?error=Invalid username or password');
             exit();
         }

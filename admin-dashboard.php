@@ -1,563 +1,393 @@
 <?php
-// Start session to access $_SESSION superglobal
-session_start();
-// Include file to access $pdo database object
+// Admin dashboard: the whole marketplace at a glance.
+// Numbers: "sales booked" = every order except cancelled ones; "delivered" = completed orders
+// (buyers pay on delivery, so that is money actually received). Same rules as the Seller Hub.
 require_once 'config/database.php';
+require_once 'includes/admin.php';
+require_once 'includes/orders.php';
 
-// Check session variables with isset() and logical operators
-if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
-    // Send HTTP redirect header
-    header("Location: login.php");
-    // Stop script execution
-    exit();
-}
+$admin_id = admin_require_login();
 
-// Try-catch block for exception handling
+$SALE = "o.status <> 'cancelled'";
+$load_error = false;
+
+$kpi = ['to_handle' => 0, 'pending' => 0, 'processing' => 0, 'shipped' => 0, 'sellers_waiting' => 0,
+        'live' => 0, 'hidden' => 0, 'out' => 0, 'low' => 0, 'buyers' => 0, 'sellers' => 0, 'new_users' => 0, 'inactive' => 0];
+$sales = ['amount' => 0.0, 'orders' => 0, 'units' => 0, 'prev' => 0.0, 'delivered' => 0.0];
+$daily = [];
+$waiting_orders = [];
+$top_sellers = [];
+$pending_sellers = [];
+$activity = [];
+$stale_orders = 0;
+
 try {
-    // PDO query() method executes SQL, fetchColumn() gets single value
-    $total_users = $pdo->query("SELECT COUNT(*) FROM users WHERE status = 'active'")->fetchColumn();
-    // Soft deletes preserve historical data while hiding items from normal operations
-    // This maintains referential integrity for past orders while removing products from catalog
-    $total_products = $pdo->query("SELECT COUNT(*) FROM products WHERE is_deleted = 0")->fetchColumn();
-    
-    // TOTAL ORDERS COUNT: All orders regardless of current status
-    // Includes pending, completed, cancelled, processing, shipped, and all other states
-    // Provides overall transaction volume metric for business analysis
-    $total_orders = $pdo->query("SELECT COUNT(*) FROM orders")->fetchColumn();
-    
-    // ===================================================================
-    // USER SEGMENTATION METRICS: Role-based user analysis
-    // ===================================================================
-    // These queries help understand the composition and balance of the user base
-    
-    // SUPPLIERS COUNT: Users who can add/manage products for sale
-    // Combined WHERE clause ensures both active status AND supplier role
-    // Helps track business ecosystem health and supplier engagement
-    $total_suppliers = $pdo->query("SELECT COUNT(*) FROM users WHERE role = 'supplier' AND status = 'active'")->fetchColumn();
-    
-    // BUYERS COUNT: Users who can purchase products
-    // Active buyers represent the customer base size
-    // Critical metric for understanding market reach and customer engagement
-    $total_buyers = $pdo->query("SELECT COUNT(*) FROM users WHERE role = 'buyer' AND status = 'active'")->fetchColumn();
-    
-    // ===================================================================
-    // SYSTEM HEALTH METRICS: Inactive and deleted entity tracking
-    // ===================================================================
-    // These metrics help admins understand system maintenance needs
-    
-    // INACTIVE USERS: Accounts that are suspended or deactivated
-    // High numbers might indicate user satisfaction issues or need for cleanup
-    // Chain method calls: query() then fetchColumn()
-    $total_products = $pdo->query("SELECT COUNT(*) FROM products WHERE is_deleted = 0")->fetchColumn();
-    $total_orders = $pdo->query("SELECT COUNT(*) FROM orders")->fetchColumn();
-    $total_suppliers = $pdo->query("SELECT COUNT(*) FROM users WHERE role = 'supplier' AND status = 'active'")->fetchColumn();
-    $total_buyers = $pdo->query("SELECT COUNT(*) FROM users WHERE role = 'buyer' AND status = 'active'")->fetchColumn();
-    $inactive_users = $pdo->query("SELECT COUNT(*) FROM users WHERE status = 'inactive'")->fetchColumn();
-    $deleted_products = $pdo->query("SELECT COUNT(*) FROM products WHERE is_deleted = 1")->fetchColumn();
-    
-    // SQL DATE_SUB() function with INTERVAL for date calculations
-    $recent_users = $pdo->query("SELECT COUNT(*) FROM users WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)")->fetchColumn();
-    $recent_products = $pdo->query("SELECT COUNT(*) FROM products WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) AND is_deleted = 0")->fetchColumn();
-    
-    // SQL COALESCE() function handles NULL values, returns 0 if SUM is NULL
-    $total_revenue = $pdo->query("SELECT COALESCE(SUM(total_amount), 0) FROM orders WHERE status = 'completed'")->fetchColumn();
-    $pending_orders = $pdo->query("SELECT COUNT(*) FROM orders WHERE status = 'pending'")->fetchColumn();
-// Catch PDOException class for database errors
-} catch (PDOException $e) {
-    // Multiple variable assignment in single statement
-    $total_users = $total_products = $total_orders = $total_suppliers = $total_buyers = 0;
-    $inactive_users = $deleted_products = $recent_users = $recent_products = 0;
-    $total_revenue = $pending_orders = 0;
-    
-    // Store error message for display to admin with technical details
-    // This helps with debugging database connectivity issues
-    $error_message = "Error fetching dashboard data: " . $e->getMessage();
-}
+    // ---- Orders ----
+    foreach ($pdo->query("SELECT status, COUNT(*) AS n FROM orders GROUP BY status") as $row) {
+        if (isset($kpi[$row['status']])) {
+            $kpi[$row['status']] = (int) $row['n'];
+        }
+    }
+    $kpi['to_handle'] = $kpi['pending'] + $kpi['processing'];
+    $stale_orders = (int) $pdo->query("SELECT COUNT(*) FROM orders WHERE status IN ('pending','processing') AND created_at < NOW() - INTERVAL 2 DAY")->fetchColumn();
 
-// Try-catch blocks with fetchAll() method returning associative arrays
-try {
-    // fetchAll(PDO::FETCH_ASSOC) returns array of associative arrays
-    $recent_users_list = $pdo->query("
-        SELECT name, username, role, created_at 
-        FROM users 
-        WHERE status = 'active' 
-        ORDER BY created_at DESC 
+    // ---- Sales: last 30 days (today included) and the 30 days before ----
+    $row = $pdo->query("SELECT COALESCE(SUM(oi.price * oi.quantity), 0) AS amount, COUNT(DISTINCT o.id) AS orders, COALESCE(SUM(oi.quantity), 0) AS units
+                        FROM orders o JOIN order_items oi ON oi.order_id = o.id
+                        WHERE $SALE AND o.created_at >= CURDATE() - INTERVAL 29 DAY")->fetch(PDO::FETCH_ASSOC);
+    $sales['amount'] = (float) $row['amount'];
+    $sales['orders'] = (int) $row['orders'];
+    $sales['units'] = (int) $row['units'];
+    $sales['prev'] = (float) $pdo->query("SELECT COALESCE(SUM(o.total_amount), 0) FROM orders o
+                                           WHERE $SALE AND o.created_at >= CURDATE() - INTERVAL 59 DAY AND o.created_at < CURDATE() - INTERVAL 29 DAY")->fetchColumn();
+    $sales['delivered'] = (float) $pdo->query("SELECT COALESCE(SUM(o.total_amount), 0) FROM orders o
+                                                WHERE o.status = 'completed' AND o.created_at >= CURDATE() - INTERVAL 29 DAY")->fetchColumn();
+
+    $today = (string) $pdo->query('SELECT CURDATE()')->fetchColumn();
+    $by_day = [];
+    foreach ($pdo->query("SELECT DATE(o.created_at) AS d, SUM(oi.price * oi.quantity) AS amount, COUNT(DISTINCT o.id) AS orders, SUM(oi.quantity) AS units
+                          FROM orders o JOIN order_items oi ON oi.order_id = o.id
+                          WHERE $SALE AND o.created_at >= CURDATE() - INTERVAL 29 DAY
+                          GROUP BY DATE(o.created_at)") as $r) {
+        $by_day[$r['d']] = $r;
+    }
+    $day = new DateTime($today);
+    $day->modify('-29 days');
+    for ($i = 0; $i < 30; $i++) {
+        $key = $day->format('Y-m-d');
+        $r = $by_day[$key] ?? null;
+        $daily[] = ['date' => $key, 'amount' => $r ? round((float) $r['amount'], 2) : 0.0,
+                    'orders' => $r ? (int) $r['orders'] : 0, 'units' => $r ? (int) $r['units'] : 0];
+        $day->modify('+1 day');
+    }
+
+    // ---- Products ----
+    $row = $pdo->query("SELECT
+            SUM(CASE WHEN " . STORE_VISIBLE_SQL . " THEN 1 ELSE 0 END) AS live,
+            SUM(CASE WHEN " . STORE_VISIBLE_SQL . " AND p.stock_quantity <= 0 THEN 1 ELSE 0 END) AS out_of_stock,
+            SUM(CASE WHEN " . STORE_VISIBLE_SQL . " AND p.stock_quantity > 0 AND p.stock_quantity < 10 THEN 1 ELSE 0 END) AS low,
+            SUM(CASE WHEN COALESCE(p.is_deleted, 0) = 0 AND p.is_hidden = 1 THEN 1 ELSE 0 END) AS hidden
+        FROM products p JOIN users u ON u.id = p.supplier_id")->fetch(PDO::FETCH_ASSOC);
+    $kpi['live'] = (int) $row['live'];
+    $kpi['out'] = (int) $row['out_of_stock'];
+    $kpi['low'] = (int) $row['low'];
+    $kpi['hidden'] = (int) $row['hidden'];
+
+    // ---- People ----
+    $row = $pdo->query("SELECT SUM(role = 'buyer' AND status = 'active') AS buyers, SUM(role = 'supplier' AND status = 'active') AS sellers,
+                               SUM(role = 'buyer' AND created_at >= NOW() - INTERVAL 7 DAY) AS new_users, SUM(status IS NULL OR status <> 'active') AS inactive
+                        FROM users")->fetch(PDO::FETCH_ASSOC);
+    $kpi['buyers'] = (int) $row['buyers'];
+    $kpi['sellers'] = (int) $row['sellers'];
+    $kpi['new_users'] = (int) $row['new_users'];
+    $kpi['inactive'] = (int) $row['inactive'];
+    $kpi['sellers_waiting'] = admin_pending_seller_count($pdo);
+
+    // ---- Lists ----
+    $waiting_orders = $pdo->query("
+        SELECT o.id, o.status, o.total_amount, o.created_at,
+               COALESCE(NULLIF(o.shipping_name, ''), u.username) AS buyer,
+               (SELECT COALESCE(SUM(oi.quantity), 0) FROM order_items oi WHERE oi.order_id = o.id) AS units
+        FROM orders o JOIN users u ON u.id = o.user_id
+        WHERE o.status IN ('pending', 'processing')
+        ORDER BY o.created_at ASC, o.id ASC
+        LIMIT 6
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    $top_sellers = $pdo->query("
+        SELECT u.id, COALESCE(NULLIF(sp.company_name, ''), u.username) AS store_name,
+               SUM(oi.price * oi.quantity) AS amount, COUNT(DISTINCT o.id) AS orders, SUM(oi.quantity) AS units
+        FROM orders o
+        JOIN order_items oi ON oi.order_id = o.id
+        JOIN products p ON p.id = oi.product_id
+        JOIN users u ON u.id = p.supplier_id
+        LEFT JOIN supplier_profile sp ON sp.user_id = u.id
+        WHERE $SALE AND o.created_at >= CURDATE() - INTERVAL 29 DAY
+        GROUP BY u.id, store_name
+        ORDER BY amount DESC
         LIMIT 5
     ")->fetchAll(PDO::FETCH_ASSOC);
-} catch (PDOException $e) {
-    // Assign empty array on exception
-    $recent_users_list = [];
-}
 
-try {
-    $recent_products_list = $pdo->query("
-        SELECT name, price, stock_quantity, created_at 
-        FROM products 
-        WHERE is_deleted = 0 
-        ORDER BY created_at DESC 
+    $pending_sellers = $pdo->query("
+        SELECT u.id, u.username, u.created_at, COALESCE(NULLIF(sp.company_name, ''), u.username) AS store_name,
+               (SELECT COUNT(*) FROM products p WHERE p.supplier_id = u.id AND COALESCE(p.is_deleted, 0) = 0) AS products
+        FROM users u JOIN supplier_profile sp ON sp.user_id = u.id
+        WHERE u.role = 'supplier' AND u.status = 'active' AND sp.approval_status = 'pending'
+        ORDER BY u.created_at ASC
         LIMIT 5
     ")->fetchAll(PDO::FETCH_ASSOC);
+
+    $activity = $pdo->query("SELECT * FROM activity_log ORDER BY created_at DESC, id DESC LIMIT 7")->fetchAll(PDO::FETCH_ASSOC);
 } catch (PDOException $e) {
-    $recent_products_list = [];
+    error_log('admin-dashboard: ' . $e->getMessage());
+    $load_error = true;
 }
 
-try {
-    // SQL comparison operators (<=) and logical operators (AND)
-    $low_stock_products = $pdo->query("
-        SELECT name, stock_quantity 
-        FROM products 
-        WHERE is_deleted = 0 AND stock_quantity <= 5 
-        ORDER BY stock_quantity ASC 
-        LIMIT 10
-    ")->fetchAll(PDO::FETCH_ASSOC);
-} catch (PDOException $e) {
-    $low_stock_products = [];
+$delta = null;
+if ($sales['prev'] > 0) {
+    $delta = (int) round(($sales['amount'] - $sales['prev']) / $sales['prev'] * 100);
+}
+$chart_data = array_map(function ($d) {
+    return ['d' => $d['date'], 'v' => $d['amount'], 'o' => $d['orders'], 'u' => $d['units']];
+}, $daily);
+$top_max = $top_sellers ? max(array_map('floatval', array_column($top_sellers, 'amount'))) : 0;
+
+/** "waiting 3 days" for an order that has not moved on yet. */
+function ad_waiting($created_at)
+{
+    $hours = (time() - strtotime((string) $created_at)) / 3600;
+    if ($hours < 1) {
+        return 'just now';
+    }
+    if ($hours < 48) {
+        return 'waiting ' . (int) floor($hours) . ' h';
+    }
+    return 'waiting ' . (int) floor($hours / 24) . ' days';
 }
 ?>
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Admin Dashboard - Inventory Management System</title>
-    <!-- Bootstrap 5 CSS for responsive design and UI components -->
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <!-- Font Awesome for icons throughout the dashboard -->
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
-    <!-- Chart.js for potential future analytics charts -->
-    <link href="https://cdn.jsdelivr.net/npm/chart.js@3.9.1/dist/chart.min.js" rel="stylesheet">
-    <link rel="stylesheet" href="css/unified-dashboard.css?v=<?php echo time(); ?>">
-    <link rel="stylesheet" href="css/cyberpunk-header.css?v=2">
-
+    <title>Admin dashboard - ProStock</title>
+    <?php store_head_assets(); ?>
+    <?php admin_head_assets(); ?>
 </head>
-<body>
-    <!-- Navigation Bar with user information and logout option -->
-    <nav class="navbar navbar-expand-lg navbar-light navbar-custom mb-4">
-        <div class="container-fluid">
-            <!-- Brand/Logo section -->
-            <a class="navbar-brand d-flex align-items-center" href="#">
-                <i class="fas fa-user-shield"></i>
-                <strong>Inventory System</strong>
-            </a>
-            <!-- User dropdown menu -->
-            <div class="navbar-nav ms-auto">
-                <div class="nav-item dropdown">
-                    <a class="nav-link dropdown-toggle" href="#" id="navbarDropdown" role="button" data-bs-toggle="dropdown">
-                        <i class="fas fa-user-circle"></i> 
-                        <!-- htmlspecialchars() prevents XSS attacks -->
-                        <?php echo htmlspecialchars($_SESSION['username']); ?>
-                    </a>
-                    <ul class="dropdown-menu">
-                        <li><a class="dropdown-item" href="index.php"><i class="fas fa-home"></i> Home</a></li>
-                        <li><hr class="dropdown-divider"></li>
-                        <li><a class="dropdown-item" href="logout.php"><i class="fas fa-sign-out-alt"></i> Logout</a></li>
-                    </ul>
-                </div>
-            </div>
-        </div>
-    </nav>
+<body class="st-page">
+    <a class="st-skip" href="#main">Skip to content</a>
+    <?php include 'includes/navbar.php'; ?>
 
-    <div class="container-fluid">
-        <!-- Dashboard Header with welcome message and current date/time -->
-        <div class="dashboard-header p-4 mb-4">
-            <div class="row align-items-center">
-                <div class="col-md-8">
-                    <h1 class="welcome-text mb-2">
-                        <i class="fas fa-tachometer-alt text-primary"></i> 
-                        <!-- Echo statement with htmlspecialchars() function -->
-                        Welcome, <?php echo htmlspecialchars($_SESSION['username']); ?>!
-                    </h1>
-                    <p class="lead mb-0">Manage your inventory system from this comprehensive dashboard</p>
+    <main id="main" class="st-main">
+        <div class="st-container">
+            <div class="st-page-head">
+                <div>
+                    <h1>Admin dashboard</h1>
+                    <p><i class="fas fa-shield-halved"></i> The whole marketplace at a glance: sales, orders, stores and products</p>
                 </div>
-                <div class="col-md-4 text-end">
-                    <!-- PHP date() function with format strings -->
-                    <div class="text-muted">
-                        <i class="fas fa-calendar"></i> <?php echo date('l, F j, Y'); ?><br>
-                        <i class="fas fa-clock"></i> <?php echo date('g:i A'); ?>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- Alert Messages System -->
-        <!-- Display success/error messages stored in session -->
-        <?php if (isset($_SESSION['message'])): ?>
-            <div class="alert alert-<?php echo $_SESSION['msg_type']; ?> alert-dismissible fade show" role="alert">
-                <?php 
-                // Display message and immediately clear it from session
-                echo $_SESSION['message']; 
-                unset($_SESSION['message']);
-                unset($_SESSION['msg_type']);
-                ?>
-                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-            </div>
-        <?php endif; ?>
-
-        <!-- Display database error messages to admin -->
-        <?php if (isset($error_message)): ?>
-            <div class="alert alert-warning alert-dismissible fade show" role="alert">
-                <i class="fas fa-exclamation-triangle"></i> <?php echo $error_message; ?>
-                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-            </div>
-        <?php endif; ?>
-
-        <!-- Main Statistics Overview Row -->
-        <div class="row mb-4">
-            <!-- Total Users Card -->
-            <div class="col-lg-3 col-md-6 mb-4">
-                <div class="stat-card users p-4">
-                    <div class="d-flex align-items-center">
-                        <div class="stat-icon users me-3">
-                            <i class="fas fa-users"></i>
-                        </div>
-                        <div>
-                            <!-- number_format() adds thousands separators -->
-                            <h3 class="mb-1"><?php echo number_format($total_users); ?></h3>
-                            <p class="mb-0 text-muted">Total Users</p>
-                            <!-- Conditional statement with comparison operator -->
-                            <?php if ($recent_users > 0): ?>
-                                <small class="text-success">+<?php echo $recent_users; ?> this week</small>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Total Products Card -->
-            <div class="col-lg-3 col-md-6 mb-4">
-                <div class="stat-card products p-4">
-                    <div class="d-flex align-items-center">
-                        <div class="stat-icon products me-3">
-                            <i class="fas fa-box"></i>
-                        </div>
-                        <div>
-                            <h3 class="mb-1"><?php echo number_format($total_products); ?></h3>
-                            <p class="mb-0 text-muted">Total Products</p>
-                            <?php if ($recent_products > 0): ?>
-                                <small class="text-success">+<?php echo $recent_products; ?> this week</small>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Total Orders Card -->
-            <div class="col-lg-3 col-md-6 mb-4">
-                <div class="stat-card orders p-4">
-                    <div class="d-flex align-items-center">
-                        <div class="stat-icon orders me-3">
-                            <i class="fas fa-shopping-cart"></i>
-                        </div>
-                        <div>
-                            <h3 class="mb-1"><?php echo number_format($total_orders); ?></h3>
-                            <p class="mb-0 text-muted">Total Orders</p>
-                            <!-- Show pending orders as a warning indicator -->
-                            <?php if ($pending_orders > 0): ?>
-                                <small class="text-warning"><?php echo $pending_orders; ?> pending</small>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Total Revenue Card -->
-            <div class="col-lg-3 col-md-6 mb-4">
-                <div class="stat-card revenue p-4">
-                    <div class="d-flex align-items-center">
-                        <div class="stat-icon revenue me-3">
-                            <i class="fas fa-rupee-sign"></i>
-                        </div>
-                        <div>
-                            <!-- Format currency with 2 decimal places -->
-                            <h3 class="mb-1">₹<?php echo number_format($total_revenue, 2); ?></h3>
-                            <p class="mb-0 text-muted">Total Revenue</p>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- Secondary Statistics Row -->
-        <div class="row mb-4">
-            <!-- Suppliers Count -->
-            <div class="col-md-3">
-                <div class="stat-card p-3 text-center">
-                    <i class="fas fa-industry fa-2x text-primary mb-2"></i>
-                    <h4><?php echo number_format($total_suppliers); ?></h4>
-                    <p class="mb-0 text-muted">Suppliers</p>
-                </div>
-            </div>
-            <!-- Buyers Count -->
-            <div class="col-md-3">
-                <div class="stat-card p-3 text-center">
-                    <i class="fas fa-shopping-bag fa-2x text-success mb-2"></i>
-                    <h4><?php echo number_format($total_buyers); ?></h4>
-                    <p class="mb-0 text-muted">Buyers</p>
-                </div>
-            </div>
-            <!-- Inactive Users Count -->
-            <div class="col-md-3">
-                <div class="stat-card p-3 text-center">
-                    <i class="fas fa-user-slash fa-2x text-warning mb-2"></i>
-                    <h4><?php echo number_format($inactive_users); ?></h4>
-                    <p class="mb-0 text-muted">Inactive Users</p>
-                </div>
-            </div>
-            <!-- Deleted Products Count -->
-            <div class="col-md-3">
-                <div class="stat-card p-3 text-center">
-                    <i class="fas fa-archive fa-2x text-danger mb-2"></i>
-                    <h4><?php echo number_format($deleted_products); ?></h4>
-                    <p class="mb-0 text-muted">Deleted Products</p>
-                </div>
-            </div>
-        </div>
-
-
-
-        <!-- Management Sections Grid -->
-        <div class="row mb-4">
-            <!-- User Management Section -->
-            <div class="col-lg-4 col-md-6 mb-4">
-                <div class="management-card p-4 text-center">
-                    <i class="fas fa-users-cog fa-4x text-primary mb-3"></i>
-                    <h5 class="card-title">User Management</h5>
-                    <p class="card-text">Manage user accounts, roles, and permissions</p>
-                    <div class="d-grid gap-2">
-                        <a href="manage-users.php" class="btn btn-gradient primary">
-                            <i class="fas fa-users"></i> Manage Users
-                        </a>
-                        <a href="manage-users.php#addUser" class="btn btn-outline-primary btn-sm" onclick="localStorage.setItem('openAddUserModal', 'true');">
-                            <i class="fas fa-user-plus"></i> Add New User
-                        </a>
-                    </div>
+                <div class="sh-actions">
+                    <?php if ($kpi['sellers_waiting'] > 0): ?>
+                        <a href="admin-sellers.php?tab=pending" class="st-btn st-btn-primary"><i class="fas fa-store"></i> Review <?php echo $kpi['sellers_waiting']; ?> store<?php echo $kpi['sellers_waiting'] === 1 ? '' : 's'; ?></a>
+                    <?php endif; ?>
+                    <a href="reports.php" class="st-btn st-btn-outline"><i class="fas fa-file-lines"></i> Reports</a>
+                    <a href="index.php" class="st-btn st-btn-outline"><i class="fas fa-eye"></i> View shop</a>
                 </div>
             </div>
 
-            <!-- Product Management Section -->
-            <div class="col-lg-4 col-md-6 mb-4">
-                <div class="management-card p-4 text-center">
-                    <i class="fas fa-boxes fa-4x text-success mb-3"></i>
-                    <h5 class="card-title">Product Management</h5>
-                    <p class="card-text">Add, edit, and organize your product inventory</p>
-                    <div class="d-grid gap-2">
-                        <a href="manage-products.php" class="btn btn-gradient success">
-                            <i class="fas fa-box"></i> Manage Products
-                        </a>
-                        <div class="row g-2">
-                            <div class="col-6">
-                                <a href="product-list.php" class="btn btn-outline-success btn-sm">
-                                    <i class="fas fa-list"></i> Product List
-                                </a>
-                            </div>
-                            <div class="col-6">
-                                <a href="add-product.php" class="btn btn-outline-success btn-sm">
-                                    <i class="fas fa-plus"></i> Add Product
-                                </a>
-                            </div>
-                        </div>
-                    </div>
-                </div>
+            <?php store_flash(); ?>
+            <?php if ($load_error): ?>
+                <div class="st-alert st-alert-error" role="alert"><i class="fas fa-circle-exclamation"></i><span>Some numbers could not be loaded. If you just updated the site, run <code>database/phase4-admin.sql</code> in phpMyAdmin.</span></div>
+            <?php endif; ?>
+
+            <div class="bd-stats ad-stats">
+                <a class="bd-stat" href="admin-orders.php">
+                    <i class="fas fa-clipboard-list tone-1"></i>
+                    <div><strong><?php echo $kpi['to_handle']; ?></strong><span>Orders to handle</span>
+                        <small><?php echo $kpi['pending']; ?> new &middot; <?php echo $kpi['processing']; ?> packing &middot; <?php echo $kpi['shipped']; ?> on the way</small></div>
+                </a>
+                <a class="bd-stat" href="admin-sellers.php?tab=pending">
+                    <i class="fas fa-store tone-2"></i>
+                    <div><strong><?php echo $kpi['sellers_waiting']; ?></strong><span>Stores to review</span>
+                        <small><?php echo $kpi['sellers']; ?> active sellers</small></div>
+                </a>
+                <a class="bd-stat" href="manage-products.php">
+                    <i class="fas fa-boxes-stacked tone-3"></i>
+                    <div><strong><?php echo $kpi['live']; ?></strong><span>Products for sale</span>
+                        <small><?php echo $kpi['out']; ?> sold out &middot; <?php echo $kpi['hidden']; ?> hidden</small></div>
+                </a>
+                <a class="bd-stat" href="manage-users.php">
+                    <i class="fas fa-users tone-4"></i>
+                    <div><strong><?php echo $kpi['buyers']; ?></strong><span>Active buyers</span>
+                        <small><?php echo $kpi['new_users']; ?> joined this week</small></div>
+                </a>
             </div>
 
-            <!-- Order Management Section -->
-            <div class="col-lg-4 col-md-6 mb-4">
-                <div class="management-card p-4 text-center">
-                    <i class="fas fa-clipboard-list fa-4x text-warning mb-3"></i>
-                    <h5 class="card-title">Order Management</h5>
-                    <p class="card-text">Track and manage customer orders and transactions</p>
-                    <div class="d-grid gap-2">
-                        <a href="admin-orders.php" class="btn btn-gradient warning">
-                            <i class="fas fa-shopping-cart"></i> Manage Orders
-                        </a>
-                        <!-- Show pending orders badge if any exist -->
-                        <?php if ($pending_orders > 0): ?>
-                            <span class="badge bg-danger"><?php echo $pending_orders; ?> Pending</span>
-                        <?php endif; ?>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Reports & Analytics Section -->
-            <div class="col-lg-4 col-md-6 mb-4">
-                <div class="management-card p-4 text-center">
-                    <i class="fas fa-chart-bar fa-4x text-info mb-3"></i>
-                    <h5 class="card-title">Reports & Analytics</h5>
-                    <p class="card-text">View detailed reports and business analytics</p>
-                    <div class="d-grid gap-2">
-                        <a href="reports.php" class="btn btn-gradient info">
-                            <i class="fas fa-chart-line"></i> View Reports
-                        </a>
-                        <a href="analytics.php" class="btn btn-outline-info btn-sm">
-                            <i class="fas fa-analytics"></i> Analytics Dashboard
-                        </a>
-                    </div>
-                </div>
-            </div>
-
-
-         <div class="col-lg-4 col-md-6 mb-4">
-                <div class="management-card p-4 text-center">
-                    <i class="fas fa-list-alt fa-4x text-secondary mb-3"></i>
-                    <h5 class="card-title">PRODUCT LIST</h5>
-                    <p class="card-text">SEE ALL PRODUCTS</p>
-                    <div class="d-grid gap-2">
-                        <a href="product-list.php" class="btn btn-gradient primary">
-                            <i class="fas fa-list"></i> Product List
-                        </a>
-                    </div>
-                </div>
-            </div>
-
-
-        </div>
-
-        <!-- Activity Feed and Alerts Row -->
-        <div class="row">
-            <!-- Recent Activity Column -->
-            <div class="col-lg-6 mb-4">
-                <div class="activity-card p-4">
-                    <h5 class="mb-4">
-                        <i class="fas fa-clock text-primary"></i> Recent Activity
-                    </h5>
-                    
-                    <!-- Recent Users Section -->
-                    <h6 class="text-muted mb-3">New Users</h6>
-                    <!-- empty() function checks if array has elements -->
-                    <?php if (!empty($recent_users_list)): ?>
-                        <!-- foreach loop iterates through array -->
-                        <?php foreach ($recent_users_list as $user): ?>
-                            <div class="activity-item">
-                                <div class="d-flex justify-content-between align-items-center">
-                                    <div>
-                                        <!-- Array access with square brackets -->
-                                        <strong><?php echo htmlspecialchars($user['name']); ?></strong>
-                                        <!-- Ternary operator for conditional CSS classes -->
-                                        <span class="badge bg-<?php echo $user['role'] == 'admin' ? 'danger' : ($user['role'] == 'supplier' ? 'primary' : 'success'); ?>">
-                                            <!-- ucfirst() capitalizes first letter -->
-                                            <?php echo ucfirst($user['role']); ?>
-                                        </span>
-                                        <br>
-                                        <small class="text-muted">@<?php echo htmlspecialchars($user['username']); ?></small>
-                                    </div>
-                                    <!-- strtotime() converts string to timestamp -->
-                                    <small class="text-muted">
-                                        <?php echo date('M j, g:i A', strtotime($user['created_at'])); ?>
-                                    </small>
+            <div class="sh-grid">
+                <div>
+                    <section class="st-card" aria-labelledby="salesTitle">
+                        <div class="sh-hero">
+                            <div>
+                                <h2 id="salesTitle" class="sh-hero-label">Sales booked in the last 30 days</h2>
+                                <div class="sh-hero-value"><?php echo store_money($sales['amount']); ?></div>
+                                <div class="sh-hero-sub">
+                                    <?php echo $sales['orders']; ?> <?php echo $sales['orders'] === 1 ? 'order' : 'orders'; ?> &middot;
+                                    <?php echo $sales['units']; ?> <?php echo $sales['units'] === 1 ? 'item' : 'items'; ?> &middot; cancelled orders not counted
+                                    <br><strong><?php echo store_money($sales['delivered']); ?></strong> of it delivered and paid (pay on delivery)
                                 </div>
                             </div>
-                        <?php endforeach; ?>
-                    <?php else: ?>
-                        <p class="text-muted">No recent users</p>
-                    <?php endif; ?>
+                            <?php if ($delta !== null): ?>
+                                <span class="sh-delta <?php echo $delta > 0 ? 'up' : ($delta < 0 ? 'down' : ''); ?>">
+                                    <i class="fas fa-arrow-<?php echo $delta >= 0 ? 'up' : 'down'; ?>" aria-hidden="true"></i>
+                                    <?php echo abs($delta); ?>% vs the 30 days before
+                                </span>
+                            <?php elseif ($sales['amount'] > 0): ?>
+                                <span class="sh-delta up"><i class="fas fa-seedling" aria-hidden="true"></i> No sales in the 30 days before</span>
+                            <?php endif; ?>
+                        </div>
 
-                    <hr>
+                        <div class="sh-chart" id="salesChart" data-chart="<?php echo store_e(json_encode($chart_data)); ?>">
+                            <?php if ($sales['amount'] <= 0): ?>
+                                <div class="sh-chart-empty"><span>No sales in the last 30 days yet. New orders show up here.</span></div>
+                            <?php endif; ?>
+                        </div>
 
-                    <!-- Recent Products Section -->
-                    <h6 class="text-muted mb-3">New Products</h6>
-                    <?php if (!empty($recent_products_list)): ?>
-                        <?php foreach ($recent_products_list as $product): ?>
-                            <div class="activity-item">
-                                <div class="d-flex justify-content-between align-items-center">
-                                    <div>
-                                        <!-- Display product name with XSS protection -->
-                                        <strong><?php echo htmlspecialchars($product['name']); ?></strong><br>
-                                        <!-- Format price with currency symbol -->
-                                        <small class="text-success">₹<?php echo number_format($product['price'], 2); ?></small>
-                                        <!-- Display stock quantity -->
-                                        <small class="text-muted">• Stock: <?php echo $product['stock_quantity']; ?></small>
-                                    </div>
-                                    <!-- Format and display creation timestamp -->
-                                    <small class="text-muted">
-                                        <?php echo date('M j, g:i A', strtotime($product['created_at'])); ?>
-                                    </small>
-                                </div>
+                        <details class="sh-tableview">
+                            <summary>Show as a table</summary>
+                            <div class="sh-tableview-scroll">
+                                <table class="st-table">
+                                    <thead><tr><th scope="col">Day</th><th scope="col" class="num">Sales</th><th scope="col" class="num">Orders</th><th scope="col" class="num">Items</th></tr></thead>
+                                    <tbody>
+                                        <?php foreach (array_reverse($daily) as $d): ?>
+                                            <tr>
+                                                <td><?php echo date('D j M', strtotime($d['date'])); ?></td>
+                                                <td class="num"><?php echo store_money($d['amount']); ?></td>
+                                                <td class="num"><?php echo $d['orders']; ?></td>
+                                                <td class="num"><?php echo $d['units']; ?></td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
                             </div>
-                        <?php endforeach; ?>
-                    <?php else: ?>
-                        <p class="text-muted">No recent products</p>
-                    <?php endif; ?>
-                </div>
-            </div>
+                        </details>
+                    </section>
 
-            <!-- Alerts and Notifications Column -->
-            <div class="col-lg-6 mb-4">
-                <div class="activity-card p-4">
-                    <h5 class="mb-4">
-                        <i class="fas fa-exclamation-triangle text-warning"></i> Alerts & Notifications
-                    </h5>
-
-                    <!-- Low Stock Alert Section -->
-                    <?php if (!empty($low_stock_products)): ?>
-                        <div class="alert alert-warning">
-                            <h6><i class="fas fa-exclamation-triangle"></i> Low Stock Alert</h6>
-                            <p class="mb-2">The following products are running low:</p>
-                            <!-- Loop through low stock products -->
-                            <?php foreach ($low_stock_products as $product): ?>
-                                <div class="low-stock-item">
-                                    <!-- Display product name with XSS protection -->
-                                    <strong><?php echo htmlspecialchars($product['name']); ?></strong>
-                                    <!-- Show remaining stock with danger badge -->
-                                    <span class="badge bg-danger"><?php echo $product['stock_quantity']; ?> left</span>
+                    <section class="st-card" aria-labelledby="ordersTitle">
+                        <div class="st-card-head">
+                            <h2 id="ordersTitle"><i class="fas fa-clipboard-list"></i> Orders waiting</h2>
+                            <a class="st-more" href="admin-orders.php">All orders <i class="fas fa-arrow-right"></i></a>
+                        </div>
+                        <?php if (!$waiting_orders): ?>
+                            <p class="bd-empty">No orders are waiting. New and packing orders appear here, oldest first.</p>
+                        <?php else: ?>
+                            <?php foreach ($waiting_orders as $o): $oid = (int) $o['id']; ?>
+                                <div class="sh-order">
+                                    <div class="sh-order-main">
+                                        <strong><a href="order-details.php?id=<?php echo $oid; ?>">Order #<?php echo $oid; ?></a></strong>
+                                        <small><?php echo date('j M, g:i A', strtotime($o['created_at'])); ?> &middot; <?php echo store_e(mb_strimwidth((string) $o['buyer'], 0, 28, '…')); ?> &middot; <?php echo (int) $o['units']; ?> <?php echo (int) $o['units'] === 1 ? 'item' : 'items'; ?> &middot; <?php echo store_money($o['total_amount']); ?>
+                                            &middot; <span class="<?php echo (time() - strtotime($o['created_at'])) > 172800 ? 'ad-warn' : ''; ?>"><?php echo ad_waiting($o['created_at']); ?></span></small>
+                                    </div>
+                                    <?php echo order_status_badge($o['status']); ?>
+                                    <div class="sh-order-actions">
+                                        <a href="order-details.php?id=<?php echo $oid; ?>" class="st-btn st-btn-sm st-btn-outline"><i class="fas fa-eye"></i> Open</a>
+                                        <a href="packing-slip.php?order_id=<?php echo $oid; ?>" class="st-btn st-btn-sm st-btn-outline" target="_blank" rel="noopener"><i class="fas fa-print"></i> Packing slips</a>
+                                    </div>
                                 </div>
                             <?php endforeach; ?>
-                        </div>
-                    <?php endif; ?>
+                        <?php endif; ?>
+                    </section>
 
-                    <!-- Pending Orders Alert Section -->
-                    <?php if ($pending_orders > 0): ?>
-                        <div class="alert alert-info">
-                            <h6><i class="fas fa-shopping-cart"></i> Pending Orders</h6>
-                            <p class="mb-0">You have <strong><?php echo $pending_orders; ?></strong> orders waiting for processing.</p>
-                            <a href="admin-orders.php" class="btn btn-sm btn-info mt-2">Review Orders</a>
+                    <section class="st-card" aria-labelledby="topTitle">
+                        <div class="st-card-head">
+                            <h2 id="topTitle"><i class="fas fa-trophy"></i> Top stores (30 days)</h2>
+                            <a class="st-more" href="reports.php">Reports <i class="fas fa-arrow-right"></i></a>
                         </div>
-                    <?php endif; ?>
+                        <?php if (!$top_sellers): ?>
+                            <p class="bd-empty">No sales in the last 30 days yet.</p>
+                        <?php else: ?>
+                            <?php foreach ($top_sellers as $s): ?>
+                                <div class="sh-row">
+                                    <span class="ad-avatar sm" aria-hidden="true"><?php echo store_e(mb_strtoupper(mb_substr($s['store_name'], 0, 1))); ?></span>
+                                    <div class="sh-row-main">
+                                        <span class="nm"><?php echo store_e($s['store_name']); ?></span>
+                                        <div class="sh-meter" aria-hidden="true"><span style="width:<?php echo $top_max > 0 ? max(4, round((float) $s['amount'] / $top_max * 100)) : 0; ?>%"></span></div>
+                                    </div>
+                                    <div class="sh-row-side ad-row-side">
+                                        <strong><?php echo store_money($s['amount']); ?></strong>
+                                        <span class="sh-muted"><?php echo (int) $s['orders']; ?> <?php echo (int) $s['orders'] === 1 ? 'order' : 'orders'; ?> &middot; <?php echo (int) $s['units']; ?> sold</span>
+                                    </div>
+                                </div>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                    </section>
+                </div>
 
-                    <!-- Inactive Users Alert Section -->
-                    <?php if ($inactive_users > 0): ?>
-                        <div class="alert alert-secondary">
-                            <h6><i class="fas fa-user-slash"></i> Inactive Users</h6>
-                            <p class="mb-0">There are <strong><?php echo $inactive_users; ?></strong> inactive user accounts.</p>
-                            <a href="manage-users.php?show_inactive=1" class="btn btn-sm btn-secondary mt-2">View Inactive Users</a>
+                <div>
+                    <section class="st-card" aria-labelledby="storesTitle">
+                        <div class="st-card-head">
+                            <h2 id="storesTitle"><i class="fas fa-store"></i> Stores to review</h2>
+                            <a class="st-more" href="admin-sellers.php">All sellers <i class="fas fa-arrow-right"></i></a>
                         </div>
-                    <?php endif; ?>
+                        <?php if (!$pending_sellers): ?>
+                            <p class="bd-empty">No stores are waiting. New seller sign-ups appear here.</p>
+                        <?php else: ?>
+                            <?php foreach ($pending_sellers as $s): ?>
+                                <div class="sh-row">
+                                    <span class="ad-avatar sm" aria-hidden="true"><?php echo store_e(mb_strtoupper(mb_substr($s['store_name'], 0, 1))); ?></span>
+                                    <div class="sh-row-main">
+                                        <a class="nm" href="admin-sellers.php?tab=pending#seller-<?php echo (int) $s['id']; ?>"><?php echo store_e($s['store_name']); ?></a>
+                                        <small class="sh-muted"><?php echo store_e($s['username']); ?> &middot; <?php echo (int) $s['products']; ?> product<?php echo (int) $s['products'] === 1 ? '' : 's'; ?> &middot; joined <?php echo store_e(admin_time_ago($s['created_at'])); ?></small>
+                                    </div>
+                                    <form method="POST" action="admin-sellers.php" data-once>
+                                        <?php echo csrf_field(); ?>
+                                        <input type="hidden" name="seller_id" value="<?php echo (int) $s['id']; ?>">
+                                        <input type="hidden" name="decision" value="approve">
+                                        <input type="hidden" name="return" value="admin-dashboard.php">
+                                        <button type="submit" class="st-btn st-btn-sm st-btn-primary"><i class="fas fa-check"></i> Approve</button>
+                                    </form>
+                                </div>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
+                    </section>
 
-                    <!-- System Status Section -->
-                    <div class="alert alert-success">
-                        <h6><i class="fas fa-check-circle"></i> System Status</h6>
-                        <p class="mb-0">All systems operational. Last backup: <?php echo date('M j, Y g:i A'); ?></p>
-                    </div>
+                    <section class="st-card" aria-labelledby="attTitle">
+                        <h2 id="attTitle"><i class="fas fa-bell"></i> Needs attention</h2>
+                        <ul class="ad-attention">
+                            <li class="<?php echo $stale_orders > 0 ? 'is-on' : ''; ?>">
+                                <a href="admin-orders.php"><i class="fas fa-hourglass-half"></i> <span><strong><?php echo $stale_orders; ?></strong> order<?php echo $stale_orders === 1 ? '' : 's'; ?> waiting more than 2 days</span></a>
+                            </li>
+                            <li class="<?php echo $kpi['out'] > 0 ? 'is-on' : ''; ?>">
+                                <a href="manage-products.php"><i class="fas fa-box-open"></i> <span><strong><?php echo $kpi['out']; ?></strong> product<?php echo $kpi['out'] === 1 ? '' : 's'; ?> sold out &middot; <?php echo $kpi['low']; ?> running low</span></a>
+                            </li>
+                            <li class="<?php echo $kpi['hidden'] > 0 ? 'is-on' : ''; ?>">
+                                <a href="manage-products.php?visibility=hidden"><i class="fas fa-eye-slash"></i> <span><strong><?php echo $kpi['hidden']; ?></strong> hidden product<?php echo $kpi['hidden'] === 1 ? '' : 's'; ?></span></a>
+                            </li>
+                            <li class="<?php echo $kpi['inactive'] > 0 ? 'is-on' : ''; ?>">
+                                <a href="manage-users.php?show_inactive=1"><i class="fas fa-user-slash"></i> <span><strong><?php echo $kpi['inactive']; ?></strong> inactive or blocked account<?php echo $kpi['inactive'] === 1 ? '' : 's'; ?></span></a>
+                            </li>
+                        </ul>
+                    </section>
+
+                    <section class="st-card" aria-labelledby="actTitle">
+                        <div class="st-card-head">
+                            <h2 id="actTitle"><i class="fas fa-clock-rotate-left"></i> Recent activity</h2>
+                            <a class="st-more" href="admin-activity.php">Activity log <i class="fas fa-arrow-right"></i></a>
+                        </div>
+                        <?php if (!$activity): ?>
+                            <p class="bd-empty">Nothing logged yet. Approvals, hidden products, order changes and sign-ins appear here.</p>
+                        <?php else: ?>
+                            <ol class="ad-mini-log">
+                                <?php foreach ($activity as $a): ?>
+                                    <li class="<?php echo $a['action'] === 'auth.login_failed' ? 'is-warn' : ''; ?>">
+                                        <i class="fas <?php echo store_e(activity_icon($a['action'])); ?>" aria-hidden="true"></i>
+                                        <div>
+                                            <strong><?php echo store_e(activity_label($a['action'])); ?></strong>
+                                            <?php if (trim((string) $a['details']) !== ''): ?><span><?php echo store_e(mb_strimwidth((string) $a['details'], 0, 70, '…')); ?></span><?php endif; ?>
+                                            <small class="sh-muted"><?php echo $a['actor_name'] !== '' ? store_e($a['actor_name']) . ' &middot; ' : ''; ?><?php echo store_e(admin_time_ago($a['created_at'])); ?></small>
+                                        </div>
+                                    </li>
+                                <?php endforeach; ?>
+                            </ol>
+                        <?php endif; ?>
+                    </section>
+
+                    <section class="st-card" aria-labelledby="toolsTitle">
+                        <h2 id="toolsTitle"><i class="fas fa-toolbox"></i> Tools</h2>
+                        <div class="sh-tools">
+                            <a href="admin-sellers.php"><i class="fas fa-store"></i> Sellers &amp; approvals</a>
+                            <a href="manage-users.php"><i class="fas fa-users"></i> Users</a>
+                            <a href="manage-products.php"><i class="fas fa-boxes-stacked"></i> Products</a>
+                            <a href="admin-orders.php"><i class="fas fa-bag-shopping"></i> Orders</a>
+                            <a href="reports.php"><i class="fas fa-file-lines"></i> Reports</a>
+                            <a href="analytics.php"><i class="fas fa-chart-pie"></i> Analytics</a>
+                            <a href="export-reports-csv.php"><i class="fas fa-file-csv"></i> Reports (CSV)</a>
+                            <a href="admin-activity.php"><i class="fas fa-clock-rotate-left"></i> Activity log</a>
+                        </div>
+                    </section>
                 </div>
             </div>
         </div>
-    </div>
+    </main>
 
-    <!-- JavaScript Libraries -->
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script>
-        // Auto-refresh dashboard every 5 minutes (300,000 milliseconds)
-        // This keeps the statistics current for active monitoring
-        setTimeout(function() {
-            location.reload();
-        }, 300000);
-
-        // Add smooth scrolling behavior for internal links
-        document.querySelectorAll('a[href^="#"]').forEach(anchor => {
-            anchor.addEventListener('click', function (e) {
-                e.preventDefault();
-                document.querySelector(this.getAttribute('href')).scrollIntoView({
-                    behavior: 'smooth'
-                });
-            });
-        });
-
-        // Initialize Bootstrap tooltips for better UX
-        var tooltipTriggerList = [].slice.call(document.querySelectorAll('[data-bs-toggle="tooltip"]'))
-        var tooltipList = tooltipTriggerList.map(function (tooltipTriggerEl) {
-            return new bootstrap.Tooltip(tooltipTriggerEl)
-        });
-    </script>
+    <?php include 'includes/footer.php'; ?>
 </body>
 </html>

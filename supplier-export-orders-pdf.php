@@ -153,6 +153,8 @@ ob_start();
         .status-completed { background: #d1fae5; color: #065f46; }
         .status-pending { background: #fef3c7; color: #92400e; }
         .status-processing { background: #dbeafe; color: #1e40af; }
+        /* 'shipped' is a real order status too, so it needs its own colour (purple, like the admin pages) */
+        .status-shipped { background: #ede9fe; color: #5b21b6; }
         .status-cancelled { background: #fee2e2; color: #991b1b; }
         .footer {
             margin-top: 30px;
@@ -204,14 +206,19 @@ ob_start();
             </thead>
             <tbody>
                 <?php foreach ($orders as $order): ?>
+                    <?php
+                    // The status column allows NULL, and strtolower()/ucfirst() given NULL print
+                    // "Deprecated" notices, so use an empty string and show it as "Unknown"
+                    $order_status = $order['status'] ?? '';
+                    ?>
                     <tr>
                         <td><strong>#<?php echo $order['id']; ?></strong></td>
                         <td><?php echo htmlspecialchars($order['buyer_name']); ?></td>
                         <td style="font-size: 11px;"><?php echo $order['items']; ?></td>
                         <td><strong>₹<?php echo number_format($order['total_amount'], 2); ?></strong></td>
                         <td>
-                            <span class="status status-<?php echo strtolower($order['status']); ?>">
-                                <?php echo ucfirst($order['status']); ?>
+                            <span class="status status-<?php echo strtolower($order_status); ?>">
+                                <?php echo $order_status !== '' ? ucfirst($order_status) : 'Unknown'; ?>
                             </span>
                         </td>
                         <td><?php echo date('M j, Y', strtotime($order['created_at'])); ?></td>

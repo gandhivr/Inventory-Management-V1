@@ -1,9 +1,15 @@
 <?php
 // Database setup script
+// Setup page guard: open on a fresh install (no admin account yet) or to logged-in admins only
+require_once __DIR__ . '/config/dev-guard.php';
+
 $host = 'localhost';
 $username = 'root';
 $password = '';
 $dbname = 'inventory_management';
+
+// Check the same database this script is about to set up (before anything is printed or created)
+require_setup_access(['host' => $host, 'username' => $username, 'password' => $password, 'dbname' => $dbname]);
 
 echo "<h2>Inventory Management System - Setup</h2>";
 

@@ -3,6 +3,8 @@
 session_start();
 // Include file to access $pdo database object
 require_once 'config/database.php';
+// Shared report queries (the CSV / PDF exports use the same functions)
+require_once 'includes/report-data.php';
 
 // Check session variables with isset() and logical operators
 if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
@@ -14,36 +16,21 @@ if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
 
 // Try-catch block for exception handling
 try {
-    // PDO query() method with SQL DATE_FORMAT() and aggregate functions
-    $monthly_revenue = $pdo->query("
-        SELECT 
-            DATE_FORMAT(created_at, '%Y-%m') as month,
-            COUNT(*) as orders,
-            SUM(total_amount) as revenue
-        FROM orders 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 12 MONTH)
-        AND status = 'completed'
-        GROUP BY DATE_FORMAT(created_at, '%Y-%m')
-        ORDER BY month ASC
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Revenue = delivered (completed) orders, per month for the last 12 calendar months
+    $monthly_revenue = report_monthly_revenue($pdo, 12);
 
-    // Complex query with multiple JOINs and COALESCE() function
-    $category_performance = $pdo->query("
-        SELECT 
-            u.username as category,
-            COUNT(DISTINCT p.id) as products_count,
-            COALESCE(SUM(oi.quantity), 0) as items_sold,
-            COALESCE(SUM(oi.quantity * oi.price), 0) as revenue
-        FROM users u
-        LEFT JOIN products p ON u.id = p.supplier_id
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id AND o.status = 'completed'
-        WHERE u.role = 'supplier'
-        GROUP BY u.id, u.username
-        HAVING revenue > 0
-        ORDER BY revenue DESC
-        LIMIT 10
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Supplier revenue of all time: each supplier's own items in delivered orders.
+    // (Before, a LEFT JOIN condition on orders still let the items of every order through,
+    // so cancelled and pending orders were counted as revenue.)
+    $supplier_performance = report_top_suppliers($pdo, null, null, 10);
+
+    // Chart: the same suppliers, only those with revenue
+    $category_performance = [];
+    foreach ($supplier_performance as $supplier) {
+        if ($supplier['revenue'] > 0) {
+            $category_performance[] = ['category' => $supplier['supplier_name']] + $supplier;
+        }
+    }
 
     // Query with DATE_SUB() function for date calculations
     $user_growth = $pdo->query("
@@ -57,88 +44,15 @@ try {
         ORDER BY month ASC, role
     ")->fetchAll(PDO::FETCH_ASSOC);
 
-    // Query with SQL AVG() aggregate function
-    $order_analytics = $pdo->query("
-        SELECT 
-            status,
-            COUNT(*) as count,
-            AVG(total_amount) as avg_amount,
-            SUM(total_amount) as total_revenue
-        FROM orders 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 3 MONTH)
-        GROUP BY status
-        ORDER BY count DESC
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Orders per status in the last 3 months (only the completed row is revenue)
+    [$three_months_start, $today] = report_last_months($pdo, 3);
+    $order_analytics = report_status_breakdown($pdo, $three_months_start, $today);
 
-    // Query with INNER JOINs and DISTINCT keyword
-    $top_products_revenue = $pdo->query("
-        SELECT 
-            p.name,
-            SUM(oi.quantity * oi.price) as revenue,
-            SUM(oi.quantity) as quantity_sold,
-            COUNT(DISTINCT oi.order_id) as orders_count
-        FROM products p
-        JOIN order_items oi ON p.id = oi.product_id
-        JOIN orders o ON oi.order_id = o.id
-        WHERE o.status = 'completed'
-        AND o.created_at >= DATE_SUB(NOW(), INTERVAL 3 MONTH)
-        GROUP BY p.id
-        ORDER BY revenue DESC
-        LIMIT 10
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // Top products by revenue from delivered orders in the last 3 months
+    $top_products_revenue = report_top_products($pdo, $three_months_start, $today, 10, 'revenue');
 
-    // Query with LEFT JOINs and COALESCE() for NULL handling
-    $supplier_performance = $pdo->query("
-        SELECT 
-            u.username as supplier_name,
-            COUNT(DISTINCT p.id) as products_count,
-            COALESCE(SUM(oi.quantity), 0) as items_sold,
-            COALESCE(SUM(oi.quantity * oi.price), 0) as revenue,
-            COUNT(DISTINCT o.id) as orders_received
-        FROM users u
-        LEFT JOIN products p ON u.id = p.supplier_id
-        LEFT JOIN order_items oi ON p.id = oi.product_id
-        LEFT JOIN orders o ON oi.order_id = o.id AND o.status = 'completed'
-        WHERE u.role = 'supplier'
-        GROUP BY u.id
-        ORDER BY revenue DESC
-        LIMIT 10
-    ")->fetchAll(PDO::FETCH_ASSOC);
-
-    // Complex query with UNION ALL and CONCAT() function
-    $recent_activity = $pdo->query("
-        SELECT 
-            'New User' as activity_type,
-            username as description,
-            created_at as activity_date,
-            role as additional_info
-        FROM users 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
-        
-        UNION ALL
-        
-        SELECT 
-            'New Order' as activity_type,
-            CONCAT('Order #', id, ' - $', total_amount) as description,
-            created_at as activity_date,
-            status as additional_info
-        FROM orders 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
-        
-        UNION ALL 
-        
-        SELECT 
-            'New Product' as activity_type,
-            name as description,
-            created_at as activity_date,
-            CONCAT('$', price) as additional_info
-        FROM products 
-        WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
-        AND is_deleted = 0
-        
-        ORDER BY activity_date DESC
-        LIMIT 20
-    ")->fetchAll(PDO::FETCH_ASSOC);
+    // New users, orders and products of the last 7 days (amounts in ₹)
+    $recent_activity = report_recent_activity($pdo, 7, 20);
 
 // Catch PDOException class for database errors
 } catch (PDOException $e) {
@@ -163,504 +77,122 @@ try {
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <link rel="stylesheet" href="css/base.css">
-    <link rel="stylesheet" href="css/professional-admin.css?v=<?php echo time(); ?>">
+    <link rel="stylesheet" href="css/base.css?v=4">
+    <link rel="stylesheet" href="css/professional-admin.css?v=3">
     <style>
-        /* Professional Analytics Dashboard CSS */
         body {
-            background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%) !important;
-            background-attachment: fixed !important;
-            color: #f8fafc !important;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
-            min-height: 100vh !important;
+            background: var(--ec-bg, #f8fafc);
+            color: var(--ec-text, #0f172a);
         }
-        
-        /* Professional Grid Background */
-        body::before {
-            content: '';
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background-image: 
-                linear-gradient(rgba(59, 130, 246, 0.03) 1px, transparent 1px),
-                linear-gradient(90deg, rgba(59, 130, 246, 0.03) 1px, transparent 1px);
-            background-size: 40px 40px;
-            pointer-events: none;
-            z-index: 0;
-        }
-        
-        .container-fluid {
-            position: relative;
-            z-index: 1;
-        }
-        
-        /* Navigation Styling */
-        .navbar-custom {
-            background: rgba(15, 23, 42, 0.9) !important;
-            backdrop-filter: blur(20px) !important;
-            border-bottom: 1px solid rgba(59, 130, 246, 0.2) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-        }
-        
-        .navbar-brand {
-            color: #f8fafc !important;
-            font-weight: 800 !important;
-            font-size: 1.5rem !important;
-        }
-        
-        .navbar-brand i {
-            color: #06b6d4 !important;
-            filter: drop-shadow(0 0 8px rgba(6, 182, 212, 0.4)) !important;
-        }
-        
-        .nav-link {
-            color: #cbd5e1 !important;
-            font-weight: 500 !important;
-        }
-        
-        .nav-link:hover {
-            color: #06b6d4 !important;
-        }
-        
-        /* Analytics Header */
         .analytics-header {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1rem !important;
-            padding: 2rem !important;
-            margin-bottom: 2rem !important;
-            border: 1px solid rgba(6, 182, 212, 0.2) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-            position: relative !important;
-            overflow: hidden !important;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
         }
-        
-        .analytics-header::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            height: 3px;
-            background: linear-gradient(90deg, #06b6d4, #3b82f6, #8b5cf6);
-            background-size: 200% 100%;
-            animation: gradientShift 3s ease infinite;
-        }
-        
-        @keyframes gradientShift {
-            0%, 100% { background-position: 0% 50%; }
-            50% { background-position: 100% 50%; }
-        }
-        
         .analytics-header h1 {
-            color: #f8fafc !important;
-            font-size: 2.25rem !important;
-            font-weight: 800 !important;
-            margin-bottom: 0.5rem !important;
+            font-size: 1.7rem;
+            font-weight: 700;
+            color: #0f172a;
+            margin: 0.4rem 0 0.25rem;
         }
-        
-        .analytics-header h1 i {
-            color: #06b6d4 !important;
-            filter: drop-shadow(0 0 8px rgba(6, 182, 212, 0.4)) !important;
-        }
-        
         .analytics-header .lead {
-            color: #cbd5e1 !important;
-            font-size: 1.125rem !important;
-            font-weight: 500 !important;
+            color: #64748b;
+            font-size: 0.98rem;
         }
-        
         .back-to-dashboard {
-            color: #cbd5e1 !important;
-            text-decoration: none !important;
-            font-weight: 500 !important;
-            margin-bottom: 1rem !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            gap: 0.5rem !important;
-            padding: 0.5rem 1rem !important;
-            border-radius: 0.5rem !important;
-            transition: all 0.3s ease !important;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            color: #2563eb;
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 0.9rem;
         }
-        
-        .back-to-dashboard:hover {
-            color: #06b6d4 !important;
-            background: rgba(6, 182, 212, 0.1) !important;
-            transform: translateX(-4px) !important;
-            text-decoration: none !important;
-        }
-        
-        /* Professional Cards */
-        .card, .analytics-card, .chart-card {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1rem !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-            transition: all 0.3s ease !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        .card:hover, .analytics-card:hover, .chart-card:hover {
-            transform: translateY(-2px) !important;
-            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04) !important;
-            border-color: rgba(6, 182, 212, 0.2) !important;
-        }
-        
-        .card-header, .chart-header {
-            background: rgba(6, 182, 212, 0.1) !important;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.1) !important;
-            padding: 1.5rem 2rem !important;
-            border-radius: 1rem 1rem 0 0 !important;
-        }
-        
-        .card-header h3, .card-header h4, .card-header h5, .chart-header h3, .chart-header h4 {
-            color: #f8fafc !important;
-            font-weight: 600 !important;
-            margin: 0 !important;
-            display: flex !important;
-            align-items: center !important;
-            gap: 0.75rem !important;
-        }
-        
-        .card-header i, .chart-header i {
-            color: #06b6d4 !important;
-            filter: drop-shadow(0 0 4px rgba(6, 182, 212, 0.4)) !important;
-        }
-        
-        .card-body, .chart-body {
-            padding: 2rem !important;
-            color: #f8fafc !important;
-        }
-        
-        /* Tables */
-        .table {
-            color: #f8fafc !important;
-            background: transparent !important;
-            margin-bottom: 0 !important;
-        }
-        
-        .table th {
-            color: #f8fafc !important;
-            background: rgba(6, 182, 212, 0.1) !important;
-            border-color: rgba(6, 182, 212, 0.2) !important;
-            font-weight: 600 !important;
-            text-transform: uppercase !important;
-            letter-spacing: 0.05em !important;
-            font-size: 0.875rem !important;
-            padding: 1rem 0.75rem !important;
-        }
-        
-        .table td {
-            color: #f8fafc !important;
-            border-color: rgba(255, 255, 255, 0.05) !important;
-            padding: 1rem 0.75rem !important;
-            vertical-align: middle !important;
-        }
-        
-        .table-hover tbody tr:hover {
-            background: rgba(6, 182, 212, 0.08) !important;
-            color: #f8fafc !important;
-            transform: translateX(2px) !important;
-            transition: all 0.3s ease !important;
-        }
-        
-        /* Buttons */
-        .btn {
-            font-weight: 600 !important;
-            padding: 0.75rem 1.5rem !important;
-            border-radius: 0.5rem !important;
-            border: none !important;
-            transition: all 0.3s ease !important;
-            display: inline-flex !important;
-            align-items: center !important;
-            gap: 0.5rem !important;
-        }
-        
-        .btn-primary {
-            background: #3b82f6 !important;
-            color: white !important;
-        }
-        
-        .btn-primary:hover {
-            background: #1d4ed8 !important;
-            transform: translateY(-1px) !important;
-            box-shadow: 0 10px 15px -3px rgba(59, 130, 246, 0.4) !important;
-            color: white !important;
-        }
-        
-        .btn-outline-primary {
-            background: transparent !important;
-            border: 2px solid #3b82f6 !important;
-            color: #3b82f6 !important;
-        }
-        
-        .btn-outline-primary:hover {
-            background: #3b82f6 !important;
-            color: white !important;
-            transform: translateY(-1px) !important;
-        }
-        
-        .btn-outline-success {
-            background: transparent !important;
-            border: 2px solid #10b981 !important;
-            color: #10b981 !important;
-        }
-        
-        .btn-outline-success:hover {
-            background: #10b981 !important;
-            color: white !important;
-            transform: translateY(-1px) !important;
-        }
-        
-        /* Statistics Cards */
-        .stat-card, .kpi-card {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border-radius: 1rem !important;
-            padding: 2rem !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-            text-align: center !important;
-            transition: all 0.3s ease !important;
-            position: relative !important;
-            overflow: hidden !important;
-        }
-        
-        .stat-card::before, .kpi-card::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            height: 3px;
-            background: #06b6d4;
-        }
-        
-        .stat-card:hover, .kpi-card:hover {
-            transform: translateY(-4px) !important;
-            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04), 0 0 20px rgba(6, 182, 212, 0.4) !important;
-        }
-        
-        .stat-card h3, .stat-card h4, .kpi-value {
-            color: #f8fafc !important;
-            font-family: 'JetBrains Mono', monospace !important;
-            font-size: 2rem !important;
-            font-weight: 700 !important;
-            margin-bottom: 0.5rem !important;
-        }
-        
-        .stat-card p, .kpi-label {
-            color: #cbd5e1 !important;
-            font-size: 0.875rem !important;
-            font-weight: 600 !important;
-            text-transform: uppercase !important;
-            letter-spacing: 0.05em !important;
-            margin: 0 !important;
-        }
-        
-        /* Chart Containers */
-        .chart-container {
-            background: rgba(30, 41, 59, 0.95) !important;
-            border-radius: 1rem !important;
-            padding: 2rem !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05) !important;
-            margin-bottom: 2rem !important;
-        }
-        
-        .chart-container canvas {
-            background: rgba(255, 255, 255, 0.02) !important;
-            border-radius: 0.5rem !important;
-        }
-        
-        /* Activity Feed */
-        .activity-item {
-            background: rgba(6, 182, 212, 0.05) !important;
-            padding: 1rem 1.5rem !important;
-            border-radius: 0.75rem !important;
-            margin-bottom: 1rem !important;
-            border-left: 4px solid #06b6d4 !important;
-            transition: all 0.3s ease !important;
-            position: relative !important;
-            overflow: hidden !important;
-        }
-        
-        .activity-item::before {
-            content: '';
-            position: absolute;
-            left: -100%;
-            top: 0;
-            width: 100%;
+        .back-to-dashboard:hover { color: #1d4ed8; text-decoration: underline; }
+        .chart-card, .analytics-table, .activity-feed {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            padding: 1.25rem 1.5rem;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
             height: 100%;
-            background: linear-gradient(90deg, transparent, rgba(6, 182, 212, 0.1), transparent);
-            transition: left 0.6s ease;
         }
-        
-        .activity-item:hover::before {
-            left: 100%;
+        .chart-header, .table-header, .activity-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding-bottom: 0.85rem;
+            margin-bottom: 1rem;
+            border-bottom: 1px solid #f1f5f9;
         }
-        
-        .activity-item:hover {
-            background: rgba(6, 182, 212, 0.15) !important;
-            transform: translateX(8px) !important;
-            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1) !important;
+        .chart-header h5, .table-header h5, .activity-header h5 {
+            margin: 0;
+            font-weight: 700;
+            color: #0f172a;
+            font-size: 1.05rem;
         }
-        
-        .activity-item h6 {
-            color: #f8fafc !important;
-            font-weight: 600 !important;
-            margin-bottom: 0.5rem !important;
+        .chart-container {
+            position: relative;
+            height: 310px;
+            width: 100%;
         }
-        
-        .activity-item p {
-            color: #cbd5e1 !important;
-            margin: 0 !important;
-            font-size: 0.875rem !important;
+        .rank-badge {
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            background: #eff6ff;
+            color: #2563eb;
+            font-weight: 700;
+            font-size: 0.82rem;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
         }
-        
-        .activity-item small {
-            color: #94a3b8 !important;
-            font-size: 0.75rem !important;
+        .activity-timeline {
+            display: flex;
+            flex-direction: column;
+            gap: 0.85rem;
         }
-        
-        /* Status Badges */
-        .badge {
-            font-weight: 600 !important;
-            padding: 0.4rem 0.8rem !important;
-            border-radius: 0.375rem !important;
-            font-size: 0.75rem !important;
-            text-transform: uppercase !important;
-            letter-spacing: 0.05em !important;
+        .activity-item {
+            display: flex;
+            align-items: flex-start;
+            gap: 0.9rem;
+            padding: 0.85rem 1rem;
+            border-radius: 10px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
         }
-        
-        .bg-success {
-            background: #10b981 !important;
-            color: white !important;
+        .activity-icon {
+            width: 36px;
+            height: 36px;
+            border-radius: 10px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+            background: #eff6ff;
+            color: #2563eb;
         }
-        
-        .bg-warning {
-            background: #f59e0b !important;
-            color: white !important;
+        .activity-icon.activity-new-order { background: #ecfdf5; color: #059669; }
+        .activity-icon.activity-new-product { background: #fef3c7; color: #d97706; }
+        .activity-title { font-weight: 700; color: #0f172a; font-size: 0.92rem; }
+        .activity-description { color: #475569; font-size: 0.88rem; }
+        .activity-meta { display: flex; gap: 0.85rem; margin-top: 0.25rem; font-size: 0.78rem; color: #64748b; }
+        .loading-spinner {
+            display: inline-block;
+            width: 14px;
+            height: 14px;
+            border: 2px solid rgba(37, 99, 235, 0.25);
+            border-top-color: #2563eb;
+            border-radius: 50%;
+            animation: spin 0.7s linear infinite;
         }
-        
-        .bg-danger {
-            background: #ef4444 !important;
-            color: white !important;
-        }
-        
-        .bg-info {
-            background: #06b6d4 !important;
-            color: white !important;
-        }
-        
-        /* Text Colors */
-        .text-muted {
-            color: #94a3b8 !important;
-        }
-        
-        .text-success {
-            color: #10b981 !important;
-        }
-        
-        .text-primary {
-            color: #06b6d4 !important;
-        }
-        
-        .text-warning {
-            color: #f59e0b !important;
-        }
-        
-        .text-danger {
-            color: #ef4444 !important;
-        }
-        
-        /* Dropdown Menus */
-        .dropdown-menu {
-            background: rgba(30, 41, 59, 0.95) !important;
-            backdrop-filter: blur(20px) !important;
-            border: 1px solid rgba(255, 255, 255, 0.2) !important;
-            border-radius: 0.75rem !important;
-            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04) !important;
-        }
-        
-        .dropdown-item {
-            color: #f8fafc !important;
-            padding: 0.75rem 1rem !important;
-            transition: all 0.3s ease !important;
-        }
-        
-        .dropdown-item:hover {
-            background: rgba(6, 182, 212, 0.1) !important;
-            color: #06b6d4 !important;
-            transform: translateX(4px) !important;
-        }
-        
-        /* Responsive Design */
-        @media (max-width: 768px) {
-            .analytics-header {
-                padding: 1.5rem !important;
-            }
-            
-            .analytics-header h1 {
-                font-size: 1.75rem !important;
-            }
-            
-            .card-body, .chart-body {
-                padding: 1.5rem !important;
-            }
-            
-            .stat-card, .kpi-card {
-                padding: 1.5rem !important;
-            }
-        }
-        
-        /* Animation for page load */
-        .card, .stat-card, .kpi-card {
-            animation: fadeInUp 0.6s ease-out;
-        }
-        
-        @keyframes fadeInUp {
-            from {
-                opacity: 0;
-                transform: translateY(20px);
-            }
-            to {
-                opacity: 1;
-                transform: translateY(0);
-            }
-        }
-        
-        .card:nth-child(1) { animation-delay: 0.1s; }
-        .card:nth-child(2) { animation-delay: 0.2s; }
-        .card:nth-child(3) { animation-delay: 0.3s; }
-        .card:nth-child(4) { animation-delay: 0.4s; }
+        @keyframes spin { to { transform: rotate(360deg); } }
     </style>
 </head>
 <body>
-    <nav class="navbar navbar-expand-lg navbar-light navbar-custom mb-4">
-        <div class="container-fluid">
-            <a class="navbar-brand" href="admin-dashboard.php">
-                <i class="fas fa-analytics"></i> <strong>Analytics Dashboard</strong>
-            </a>
-            <div class="navbar-nav ms-auto">
-                <div class="nav-item dropdown">
-                    <a class="nav-link dropdown-toggle" href="#" id="navbarDropdown" role="button" data-bs-toggle="dropdown">
-                        <!-- htmlspecialchars() prevents XSS attacks -->
-                        <i class="fas fa-user-circle"></i> <?php echo htmlspecialchars($_SESSION['username']); ?>
-                    </a>
-                    <ul class="dropdown-menu">
-                        <li><a class="dropdown-item" href="admin-dashboard.php"><i class="fas fa-tachometer-alt"></i> Dashboard</a></li>
-                        <li><a class="dropdown-item" href="reports.php"><i class="fas fa-chart-bar"></i> Reports</a></li>
-                        <li><hr class="dropdown-divider"></li>
-                        <li><a class="dropdown-item" href="logout.php"><i class="fas fa-sign-out-alt"></i> Logout</a></li>
-                    </ul>
-                </div>
-            </div>
-        </div>
-    </nav>
+    <?php include 'includes/navbar.php'; ?>
 
     <div class="container-fluid">
         <!-- Page Header -->
@@ -696,7 +228,7 @@ try {
         <!-- Conditional statement with isset() function -->
         <?php if (isset($error_message)): ?>
             <div class="alert alert-danger">
-                <i class="fas fa-exclamation-triangle"></i> <?php echo $error_message; ?>
+                <i class="fas fa-exclamation-triangle"></i> <?php echo htmlspecialchars($error_message); ?>
             </div>
         <?php endif; ?>
 
@@ -864,7 +396,8 @@ try {
                                     <div class="activity-meta">
                                         <!-- strtotime() converts string to timestamp, date() formats output -->
                                         <span class="activity-time"><?php echo date('M j, g:i A', strtotime($activity['activity_date'])); ?></span>
-                                        <span class="activity-info"><?php echo htmlspecialchars($activity['additional_info']); ?></span>
+                                        <!-- ?? '' because for orders this is the status column, which can be NULL -->
+                                        <span class="activity-info"><?php echo htmlspecialchars($activity['additional_info'] ?? ''); ?></span>
                                     </div>
                                 </div>
                             </div>
@@ -948,13 +481,14 @@ try {
                 labels: <?php echo json_encode(array_column($order_analytics, 'status')); ?>,
                 datasets: [{
                     data: <?php echo json_encode(array_column($order_analytics, 'count')); ?>,
-                    backgroundColor: [
-                        '#28a745',
-                        '#ffc107', 
-                        '#17a2b8',
-                        '#dc3545',
-                        '#6f42c1'
-                    ],
+                    // Colour chosen by status name, not by position, so each of the five statuses
+                    // (including processing and shipped) always gets its own colour
+                    backgroundColor: <?php
+                        $status_colors = ['completed' => '#28a745', 'pending' => '#ffc107', 'processing' => '#17a2b8', 'shipped' => '#6f42c1', 'cancelled' => '#dc3545'];
+                        echo json_encode(array_map(function ($row) use ($status_colors) {
+                            return $status_colors[$row['status'] ?? ''] ?? '#6c757d';
+                        }, $order_analytics));
+                    ?>,
                     borderWidth: 2,
                     borderColor: '#fff'
                 }]
